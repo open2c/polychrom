@@ -75,10 +75,10 @@ def test_invalid_inputs():
 
 
 def test_warning_too_many_anchors():
-    pos = _walk(1000, np.random.default_rng(2), bond=10.0)  # bonds of 10 at precision 0.01 -> 1000 steps
+    pos = _walk(1000, np.random.default_rng(2), bond=1000.0)  # 100000 grid steps: too long even for int16
     with pytest.warns(UserWarning, match="anchors"):
         _, rec = _roundtrip(pos, 0.01)
-    assert np.abs(rec - pos).max() <= 0.005 + 1e-5  # still correct, just inefficient
+    assert np.abs(rec - pos).max() <= 0.005 + 4e-3  # still correct (to float32 at these coordinates)
 
 
 def test_warning_precision_too_coarse():
@@ -168,3 +168,25 @@ def test_simulation_kwargs_replay(kw, tmp_path):
     from_disk = _make_sim(**load_hdf5_file(str(tmp_path / "initArgs_0.h5")))  # numpy scalars, e.g. np.False_
     assert from_disk.kwargs["save_precision"] == expected
     assert bool(from_disk.kwargs["save_precision"]) == bool(expected)
+
+
+def test_long_bonds_switch_to_int16(tmp_path):
+    """Chains whose bonds do not fit into int8 are stored as int16, not as anchors."""
+    pos = _walk(5000, np.random.default_rng(0), bond=5.0)
+    enc = encode_positions(pos, 0.01)
+    assert enc["pos_delta"].dtype == np.int16
+    assert len(enc["pos_anchor_idx"]) == 1
+    dec = decode_positions(enc["pos_delta"], enc["pos_anchor_idx"], enc["pos_anchor_pos"], 0.01)
+    assert np.abs(dec - pos).max() <= 0.005 + 1e-4
+
+    assert encode_positions(pos / 5, 0.01)["pos_delta"].dtype == np.int8  # bond length 1: int8
+
+    pos[2500:] += 1000  # a jump too long even for int16 becomes an anchor
+    enc = encode_positions(pos, 0.01)
+    assert list(enc["pos_anchor_idx"]) == [0, 2500]
+
+    filename = str(tmp_path / "x.h5")
+    save_hdf5_file(filename, {"pos": pos, "pos_precision": 0.01})
+    with h5py.File(filename, "r") as f:
+        assert f["pos_delta"].dtype == np.int16 and f["pos_delta"].shuffle
+    assert np.abs(load_hdf5_file(filename)["pos"] - pos).max() <= 0.005 + 1e-3
