@@ -2,6 +2,7 @@
 Comprehensive tests for hdf5_format module
 """
 
+import json
 import os
 import shutil
 import tempfile
@@ -11,6 +12,7 @@ import h5py
 import numpy as np
 import pytest
 
+from polychrom import hdf5_format
 from polychrom.hdf5_format import (
     HDF5Reporter,
     _convert_to_hdf5_array,
@@ -20,6 +22,7 @@ from polychrom.hdf5_format import (
     load_hdf5_file,
     load_URI,
     save_hdf5_file,
+    thin_trajectory,
 )
 
 
@@ -492,3 +495,93 @@ def test_continue_trajectory_gapped_blocks(tmp_path):
 
     for i in [20, 23, 25]:
         assert load_URI(uris[i])["pos"][0][0] == float(i)
+
+
+def test_list_URIs_sparse_files(tmp_path):
+    """list_URIs lists the blocks present in a file, not the whole range in its name"""
+    with h5py.File(tmp_path / "blocks_0-90.h5", "w") as f:
+        for i in range(0, 100, 10):
+            f.create_group(str(i))
+    with h5py.File(tmp_path / "blocks_100-195.h5", "w") as f:
+        for i in [100, 110, 195]:
+            f.create_group(str(i))
+    uris = list_URIs(str(tmp_path), return_dict=True)
+    assert list(uris) == list(range(0, 120, 10)) + [195]
+    assert uris[195].endswith("blocks_100-195.h5::195")
+
+
+def _make_trajectory(folder, nblocks=55, n=200, seed=0):
+    rng = np.random.default_rng(seed)
+    rep = HDF5Reporter(folder=str(folder), max_data_length=10)
+    datas = {}
+    for i in range(nblocks):
+        pos = np.cumsum(rng.normal(size=(n, 3)), axis=0).round(2).astype(np.float32)
+        datas[i] = {"pos": pos, "block": i, "time": 0.5 * i, "kineticEnergy": rng.random()}
+        rep.report("data", datas[i])
+    rep.dump_data()
+    rep.report("initArgs", {"N": n})
+    return datas
+
+
+def _check_thinned(folder, datas, kept, precision=0.1):
+    uris = list_URIs(str(folder), return_dict=True)
+    assert list(uris) == kept
+    for i in kept:
+        new = load_URI(uris[i])
+        assert np.abs(new["pos"] - datas[i]["pos"]).max() <= precision / 2 + 1e-5
+        assert new["block"] == i and new["time"] == datas[i]["time"]
+        assert new["kineticEnergy"] == datas[i]["kineticEnergy"]
+
+
+def test_thin_trajectory_out_folder(tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    datas = _make_trajectory(src)
+    before = sorted(os.listdir(src))
+    info = thin_trajectory(str(src), str(dst), stride=10, blocks_per_file=2)
+    kept = [0, 10, 20, 30, 40, 50, 54]
+    assert info["orig_blocks"] == 55 and info["kept_blocks"] == 7
+    assert sorted(os.listdir(src)) == before  # source untouched
+    assert sorted(os.listdir(dst)) == ["THINNED.json", "blocks_0-10.h5", "blocks_20-30.h5", "blocks_40-54.h5"]
+    _check_thinned(dst, datas, kept)
+    assert len(list_URIs(str(src))) == 55
+    # second call does nothing and returns the recorded info
+    assert thin_trajectory(str(src), str(dst), stride=10, blocks_per_file=2) == info
+
+
+def test_thin_trajectory_in_place(tmp_path):
+    datas = _make_trajectory(tmp_path)
+    info = thin_trajectory(str(tmp_path), stride=10, keep_last=False)
+    _check_thinned(tmp_path, datas, [0, 10, 20, 30, 40, 50])
+    assert sorted(os.listdir(tmp_path)) == ["THINNED.json", "blocks_0-50.h5", "initArgs_0.h5"]
+    assert info["new_bytes"] < info["orig_bytes"]
+    with open(tmp_path / "THINNED.json") as fh:
+        assert json.load(fh) == info
+    assert thin_trajectory(str(tmp_path), stride=10) == info  # not thinned twice
+
+
+def test_thin_trajectory_resume(tmp_path, monkeypatch):
+    """An in-place run interrupted after verification is finished by the next call"""
+    datas = _make_trajectory(tmp_path)
+
+    def interrupted(folder, info):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(hdf5_format, "_finish_thinning", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        thin_trajectory(str(tmp_path), stride=5)
+    assert os.path.exists(tmp_path / ".thin_tmp" / "READY")
+    assert len(list_URIs(str(tmp_path))) == 55  # originals still in place
+    monkeypatch.undo()
+    thin_trajectory(str(tmp_path), stride=5)
+    assert not os.path.exists(tmp_path / ".thin_tmp")
+    _check_thinned(tmp_path, datas, list(range(0, 55, 5)) + [54])
+
+
+def test_thin_trajectory_keep_positions(tmp_path):
+    """pos_precision=None keeps positions exactly as stored"""
+    datas = _make_trajectory(tmp_path / "src", nblocks=12)
+    thin_trajectory(str(tmp_path / "src"), str(tmp_path / "dst"), stride=3, pos_precision=None)
+    uris = list_URIs(str(tmp_path / "dst"), return_dict=True)
+    assert list(uris) == [0, 3, 6, 9, 11]
+    for i, uri in uris.items():
+        assert np.array_equal(load_URI(uri)["pos"], datas[i]["pos"])
