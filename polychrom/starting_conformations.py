@@ -264,50 +264,40 @@ def grow_cubic(N, boxSize, method="standard"):
     else:
         raise ValueError("method should be: standard, extended, or linear")
 
-    b = np.zeros((boxSize + 2, boxSize + 2, boxSize + 2), int)
-    for i in a:
-        b[i] = 1
+    # Store lattice sites as flat indices into a grid with a margin of two sites around the box: sites
+    # of the chain have coordinates in [0, boxSize], and a move goes at most one step further.
+    # `free` is 1 for sites inside the box [1, boxSize]^3 that are not yet taken by the chain.
+    side = boxSize + 3
+    stride = (side * side, side, 1)
+    free = np.zeros((side, side, side), np.uint8)
+    free[2:-1, 2:-1, 2:-1] = 1
+    free = bytearray(free.tobytes())
+    chain = [((x + 1) * side + y + 1) * side + z + 1 for x, y, z in a]
+    for site in chain:
+        free[site] = 0
+    axis_of_step = {stride[0]: 0, stride[1]: 1, stride[2]: 2}
 
-    for i in range((N - len(a)) // 2):
+    # Bonds the chain can grow at; a linear chain has no bond from its last site back to its first
+    n_bonds = len(chain) - 1 if method == "linear" else len(chain)
+    for i in range((N - len(chain)) // 2):
         while True:
-            if method == "linear":
-                t = np.random.randint(0, len(a) - 1)
-            else:
-                t = np.random.randint(0, len(a))
-
-            if t != len(a) - 1:
-                c = np.abs(np.array(a[t]) - np.array(a[t + 1]))
-                t0 = np.array(a[t])
-                t1 = np.array(a[t + 1])
-            else:
-                c = np.abs(np.array(a[t]) - np.array(a[0]))
-                t0 = np.array(a[t])
-                t1 = np.array(a[0])
-            cur_direction = np.argmax(c)
+            t = np.random.randint(0, n_bonds)
+            t0 = chain[t]
+            t1 = chain[t + 1] if t != len(chain) - 1 else chain[0]
+            cur_direction = axis_of_step[abs(t1 - t0)]
             while True:
                 direction = np.random.randint(0, 3)
                 if direction != cur_direction:
                     break
-            if np.random.random() > 0.5:
-                shift = 1
-            else:
-                shift = -1
-            shiftar = np.array([0, 0, 0])
-            shiftar[direction] = shift
-            t3 = t0 + shiftar
-            t4 = t1 + shiftar
-            if (
-                (b[tuple(t3)] == 0)
-                and (b[tuple(t4)] == 0)
-                and (np.min(t3) >= 1)
-                and (np.min(t4) >= 1)
-                and (np.max(t3) < boxSize + 1)
-                and (np.max(t4) < boxSize + 1)
-            ):
-                a.insert(t + 1, tuple(t3))
-                a.insert(t + 2, tuple(t4))
-                b[tuple(t3)] = 1
-                b[tuple(t4)] = 1
+            shift = stride[direction] if np.random.random() > 0.5 else -stride[direction]
+            t3 = t0 + shift
+            t4 = t1 + shift
+            if free[t3] and free[t4]:
+                chain[t + 1 : t + 1] = (t3, t4)
+                free[t3] = free[t4] = 0
+                n_bonds += 2
                 break
-                # print a
-    return np.array(a) - 1
+
+    if not chain:
+        return np.array([]) - 1
+    return np.stack(np.unravel_index(chain, (side, side, side)), axis=1) - 2
