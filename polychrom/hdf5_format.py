@@ -102,10 +102,13 @@ adds ``pos_precision`` automatically (its ``save_precision`` argument, 1/25 by d
    the maximum error is ``pos_precision / 2`` for every monomer.
 2. Differences between consecutive monomers are taken on the integer grid and stored as int8
    (dataset ``pos_delta``, shape (3, N): x-row, y-row, z-row, one compressed chunk). Because these are exact
-   integer differences, the error does **not** accumulate along the chain.
-3. Monomer 0 and any monomer whose difference does not fit into int8 (chain breaks, very stretched bonds)
+   integer differences, the error does **not** accumulate along the chain. If more than 5% of the
+   differences do not fit into int8 (bonds much longer than 127 grid steps, e.g. phantom chains with
+   long bonds), the conformation is stored as int16 instead; readers do not need to know which was used.
+3. Monomer 0 and any monomer whose difference does not fit (chain breaks, very stretched bonds)
    are "anchors": their exact grid coordinates are stored in ``pos_anchor_idx`` (int32, K) and
-   ``pos_anchor_pos`` (int32, (K, 3)).
+   ``pos_anchor_pos`` (int32, (K, 3)). Anchors are stored uncompressed (16 bytes each), so they are
+   meant to be rare.
 
 For a typical bond length of 1, this takes about 6-8 bits per coordinate, i.e. 2.5-3.5 times less than
 float32 rounded to 2 decimals. Loading functions in this module (:py:func:`load_URI`,
@@ -148,6 +151,7 @@ DEFAULT_OPTS: Dict[str, Union[int, str]] = {"compression_opts": 5, "compression"
 
 POS_ENCODING = "chain_delta_v1"
 _INT8_MAX = 127
+_INT16_MAX = 32767
 MAX_ANCHOR_FRACTION = 0.05  # warn if more than this fraction of monomers have to be stored as anchors
 MIN_BOND_STEPS = 5  # warn if the 10th percentile of bond length is below this many grid steps
 
@@ -166,7 +170,7 @@ def encode_positions(pos: np.ndarray, precision: float) -> Dict[str, np.ndarray]
     Returns
     -------
     Dict[str, np.ndarray]
-        ``pos_delta`` (int8, (D, N)), ``pos_anchor_idx`` (int32, K), ``pos_anchor_pos`` (int32, (K, D))
+        ``pos_delta`` (int8 or int16, (D, N)), ``pos_anchor_idx`` (int32, K), ``pos_anchor_pos`` (int32, (K, D))
     """
     pos = np.asarray(pos, dtype=np.float64)
     if not np.isfinite(precision) or not precision > 0:
@@ -180,15 +184,22 @@ def encode_positions(pos: np.ndarray, precision: float) -> Dict[str, np.ndarray]
         raise ValueError(f"Coordinates too large for an int32 grid with pos_precision={precision}")
     q = q.astype(np.int64)
     d = np.diff(q, axis=0, prepend=np.zeros((1, q.shape[1]), np.int64))
-    is_anchor = np.abs(d).max(axis=1, initial=0) > _INT8_MAX
+    step = np.abs(d).max(axis=1, initial=0)
+    if len(step):
+        step[0] = 0  # monomer 0 is always an anchor; its "difference" is the absolute position
+    # int8 unless too many bonds do not fit (long bonds relative to precision): then int16
+    limit, dtype = _INT8_MAX, np.int8
+    if len(step) and (step > _INT8_MAX).mean() > MAX_ANCHOR_FRACTION:
+        limit, dtype = _INT16_MAX, np.int16
+    is_anchor = step > limit
     if len(is_anchor):
         is_anchor[0] = True
-    _check_precision(d, is_anchor, precision)
+    _check_precision(d, is_anchor, precision, limit)
     anchor_idx = np.flatnonzero(is_anchor)
     anchor_pos = q[anchor_idx]
     d[anchor_idx] = 0
     return {
-        "pos_delta": np.ascontiguousarray(d.T.astype(np.int8)),
+        "pos_delta": np.ascontiguousarray(d.T.astype(dtype)),
         "pos_anchor_idx": anchor_idx.astype(np.int32),
         "pos_anchor_pos": anchor_pos.astype(np.int32),
     }
@@ -209,15 +220,15 @@ def decode_positions(
     return (q * float(precision)).astype(np.float32)
 
 
-def _check_precision(d: np.ndarray, is_anchor: np.ndarray, precision: float) -> None:
+def _check_precision(d: np.ndarray, is_anchor: np.ndarray, precision: float, limit: int = _INT8_MAX) -> None:
     """Cheap checks that precision suits the data. d: (N, 3) grid differences (d[0] is absolute)."""
     if len(d) < 20:
         return
     frac = is_anchor.mean()
     if frac > MAX_ANCHOR_FRACTION:
         warnings.warn(
-            f"{frac:.1%} of monomers have a bond component longer than {_INT8_MAX} grid steps "
-            f"({_INT8_MAX * precision:.3g} distance units) and were stored as anchors. "
+            f"{frac:.1%} of monomers have a bond component longer than {limit} grid steps "
+            f"({limit * precision:.3g} distance units) and were stored as anchors. "
             f"Storage will be inefficient; consider a coarser pos_precision than {precision}.",
             stacklevel=4,
         )
@@ -330,7 +341,10 @@ def _write_group(dataDict: Dict[str, Any], group: h5py.Group, dset_opts: Optiona
         dataDict = dict(dataDict)  # do not modify the caller's dict
         encoded = encode_positions(dataDict.pop("pos"), precision)
         delta = encoded.pop("pos_delta")
-        group.create_dataset("pos_delta", data=delta, **({**dset_opts, "chunks": delta.shape} if delta.size else {}))
+        opts = {**dset_opts, "chunks": delta.shape} if delta.size else {}
+        if delta.size and delta.dtype.itemsize > 1:
+            opts["shuffle"] = True  # high bytes of int16 differences are nearly constant
+        group.create_dataset("pos_delta", data=delta, **opts)
         for name, data in encoded.items():
             group.create_dataset(name, data=data)
         group.attrs["pos_encoding"] = POS_ENCODING
