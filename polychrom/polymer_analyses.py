@@ -586,6 +586,8 @@ def mutualSimplify(a: np.ndarray, b: np.ndarray, verbose: bool = False) -> Tuple
     - Small random perturbations are added internally to avoid numerical degeneracies
     - The function is particularly useful before calculating linking numbers, as it can
       dramatically reduce computation time
+    - Expected O(N) per sweep for polymer-dense conformations (conservative spatial
+      grid of segment starts); O(N^2) worst case for pathological long edges
     - Originally ported from openmmlib
 
     See Also
@@ -670,6 +672,8 @@ def getLinkingNumber(
     - The sign of the linking number depends on the orientation of the curves
     - Simplification is highly recommended for long polymers to reduce computation time
     - The linking number is undefined for open chains
+    - Expected O(N+M) when the projected rings are spatially separated (2D bbox
+      grid); O(N*M) worst case when their projections overlap densely
     - Originally ported from openmmlib
 
     See Also
@@ -730,6 +734,8 @@ def simplifyPolymer(data: np.ndarray, verbose: bool = False) -> np.ndarray:
     - The simplification is deterministic up to the random perturbations
     - For unknotted polymers, the result will typically be very short (3-4 monomers)
     - For complex knots, the simplified length depends on the knot complexity
+    - Expected O(N) per sweep for polymer-dense conformations (conservative spatial
+      grid of segment starts); O(N^2) worst case for pathological long edges
     """
     _require_polymer_math()
 
