@@ -534,7 +534,10 @@ class TestLinkingGrid:
         a = rng.normal(size=(300, 3))
         t = np.linspace(0, 2 * np.pi, 300, endpoint=False)
         b = np.column_stack([1e-8 * np.cos(t), 1e-8 * np.sin(t), np.zeros_like(t)])
-        b[-1] = np.array([-1e11, 0.0, 0.0])  # index/cell ~2.5e20 before the guard
+        b[-1] = np.array([-1e11, 0.0, 0.0])
+        # At this scale every bbox spans >16 cells and some indices exceed the
+        # int64 guard; the double span/absolute checks must send them to the
+        # overflow/full-scan path instead of wrapping into an endless loop.
         assert isinstance(getLinkingNumber(a, b, simplify=False, randomOffset=False), int)
 
     def test_three_by_n_input_is_transposed(self):
