@@ -355,3 +355,79 @@ class TestAlexanderInvariants:
 
         with pytest.raises(ValueError):
             alexander_invariants(np.zeros((10, 2)))
+
+
+def _lk_bruteforce(a, b):
+    """Python port of __polymer_math.cpp intersectValue over all pairs; L/2."""
+    a = np.asarray(a, float)
+    b = np.asarray(b, float)
+    M, K = len(a), len(b)
+    total = 0
+    for i in range(M):
+        p1 = a[i]
+        v1 = a[i + 1] - a[i] if i < M - 1 else a[0] - a[M - 1]
+        for j in range(K):
+            p2 = b[j]
+            v2 = b[j + 1] - b[j] if j < K - 1 else b[0] - b[K - 1]
+            v2xp2, v2xp1, v2xv1 = np.cross(v2, p2), np.cross(v2, p1), np.cross(v2, v1)
+            v1xp1, v1xp2, v1xv2 = np.cross(v1, p1), np.cross(v1, p2), np.cross(v1, v2)
+            if v2xv1[2] == 0 or v1xv2[2] == 0:
+                continue
+            t1 = (v2xp2[2] - v2xp1[2]) / v2xv1[2]
+            t2 = (v1xp1[2] - v1xp2[2]) / v1xv2[2]
+            if not (0 <= t1 <= 1) or not (0 <= t2 <= 1):
+                continue
+            x = 1 if v1xv2[2] >= 0 else -1
+            z1 = (p1 + t1 * v1)[2]
+            z2 = (p2 + t2 * v2)[2]
+            total += x if z1 >= z2 else -x
+    return int(total // 2)
+
+
+class TestNx3Convention:
+    """3x3 arrays are Nx3 (the documented contract), not 3xN."""
+
+    TRI = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.4, 0.9, 0.2]])
+    # true linking number -1; the old wrapper transposed TRI and returned 0
+    SQ = np.array(
+        [
+            [0.96220946, 0.85594737, -1.20449029],
+            [0.82137929, -1.33553931, 0.18839431],
+            [2.24093650, -0.20676666, -0.37761515],
+            [0.14215102, -0.20220307, 0.83699586],
+        ]
+    )
+
+    def test_three_point_ring_is_nx3(self):
+        from polychrom.polymer_analyses import simplifyPolymer
+
+        out = simplifyPolymer(self.TRI)
+        assert out.shape == (3, 3)
+        assert np.allclose(out, self.TRI, atol=1e-9)
+
+    def test_linking_number_three_point_ring(self):
+        from polychrom.polymer_analyses import getLinkingNumber
+
+        assert _lk_bruteforce(self.TRI, self.SQ) == -1
+        assert getLinkingNumber(self.TRI, self.SQ, simplify=False, randomOffset=False) == -1
+
+    def test_mutual_simplify_three_point_ring(self):
+        from polychrom.polymer_analyses import mutualSimplify
+
+        far_square = np.array([[2.0, 0, 0], [3.0, 0, 0], [3.0, 1, 0], [2.0, 1, 0]])
+        a, b = mutualSimplify(self.TRI, far_square)
+        # convention only: every returned point is one of the triangle's
+        # vertices (a 2-point result is the Task 3 bug, fixed there)
+        assert len(a) <= 3
+        dists = np.linalg.norm(a[:, None, :] - self.TRI[None, :, :], axis=2)
+        assert dists.min(axis=1).max() < 1e-9
+        dists_b = np.linalg.norm(b[:, None, :] - far_square[None, :, :], axis=2)
+        assert dists_b.min(axis=1).max() < 1e-9
+
+    def test_get_linking_number_does_not_mutate_input(self):
+        from polychrom.polymer_analyses import getLinkingNumber
+
+        a, b = self.TRI.copy(), self.SQ.copy()
+        getLinkingNumber(a, b, simplify=False, randomOffset=True)
+        assert np.array_equal(a, self.TRI)
+        assert np.array_equal(b, self.SQ)

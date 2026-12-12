@@ -17,18 +17,28 @@ cdef extern from "__polymer_math.h":
 
 
 
+def _as_nx3(data, name):
+    """Return a C-contiguous float64 copy shaped (N, 3).
+
+    The documented convention is N x 3.  A 3x3 array is ambiguous (3 points or
+    3 coordinates); N x 3 wins, matching the docstrings.  A (3, N) array with
+    N != 3 is transposed so the old 3 x N callers keep working.
+    """
+    arr = np.asarray(data, dtype=np.double)
+    if arr.ndim != 2:
+        raise ValueError(f"{name} must be a 2-D array, got shape {arr.shape}")
+    if arr.shape[1] == 3:
+        return np.array(arr, dtype=np.double, order="C", copy=True)
+    if arr.shape[0] == 3:
+        return np.array(arr.T, dtype=np.double, order="C", copy=True)
+    raise ValueError(f"{name} must be an (N, 3) array, got shape {arr.shape}")
+
+
 def getLinkingNumber(data1, data2, randomOffset=True):
-    if len(data1) == 3:
-        data1 = np.array(data1.T)
-    if len(data2) == 3:
-        data2 = np.array(data2.T)
-    if len(data1[0]) != 3:
-        raise ValueError
-    if len(data2[0]) != 3:
-        raise ValueError
-    data1 = np.asarray(data1, dtype=np.double, order="C")
-    data2 = np.asarray(data2, dtype=np.double, order="C")
+    data1 = _as_nx3(data1, "data1")
+    data2 = _as_nx3(data2, "data2")
     if randomOffset:
+        # _as_nx3 returns a copy, so the caller's arrays are not perturbed
         data1 += np.random.random(data1.shape) * 0.0000001
         data2 += np.random.random(data2.shape) * 0.0000001
     cdef double[:,:] olddata = np.concatenate([data1, data2], axis=0)
@@ -44,14 +54,8 @@ def mutualSimplify(data1, data2):
     """a weave.inline wrapper for polymer simplification code
     Calculates a simplified topologically equivalent polymer ring"""
 
-    if len(data1) != 3:
-        data1 = np.transpose(data1)
-    if len(data1) != 3:
-        raise ValueError("Wrong dimensions of data")
-    if len(data2) != 3:
-        data2 = np.transpose(data2)
-    if len(data2) != 3:
-        raise ValueError("Wrong dimensions of data")
+    data1 = _as_nx3(data1, "data1").T
+    data2 = _as_nx3(data2, "data2").T
 
     cdef double[:] datax1 = np.array(data1[0], float, order="C")
     cdef double[:] datay1 = np.array(data1[1], float, order="C")
@@ -81,10 +85,7 @@ def simplifyPolymer(data):
     """a weave.inline wrapper for polymer simplification code
     Calculates a simplified topologically equivalent polymer ring"""
 
-    if len(data) != 3:
-        data = np.transpose(data)
-    if len(data) != 3:
-        raise ValueError("Wrong dimensions of data")
+    data = _as_nx3(data, "data").T
     cdef double[:] datax = np.array(data[0], float, order="C")
     cdef double[:] datay = np.array(data[1], float, order="C")
     cdef double[:] dataz = np.array(data[2], float, order="C")
