@@ -10,11 +10,11 @@ cdef extern from "__polymer_math.h":
     void _mutualSimplifyCpp ( 
         double *datax1, double *datay1, double *dataz1, int N1,
         double *datax2, double *datay2, double *dataz2, int N2,
-        long *ret
+        long *ret, int forceGrid
     )
-    int _simplifyCpp (double *datax, double *datay, double *dataz, int N) 
+    int _simplifyCpp (double *datax, double *datay, double *dataz, int N, int forceGrid) 
     int _gridSelftestCpp (double *datax, double *datay, double *dataz, int N,
-                          double cell, double radius, int moves, int seed)
+                          double cell, double radius, int moves, int seed, double longLen)
 
 
 
@@ -36,10 +36,10 @@ def _as_nx3(data, name):
     raise ValueError(f"{name} must be an (N, 3) array, got shape {arr.shape}")
 
 
-def _grid_selftest(points, cell, radius, moves=0, seed=0):
+def _grid_selftest(points, cell, radius, moves=0, seed=0, long_len=0.0):
     """Test-only: build the segment-start grid over `points`, apply `moves`
-    midpoint moves, and compare every query against brute force. Returns the
-    number of candidates the grid missed (0 is correct)."""
+    midpoint moves, and compare every query (grid + overflow, like production)
+    against brute force. Returns the number of candidates the grid missed."""
     data = _as_nx3(points, "points")
     cdef double[:] xs = np.array(data[:, 0], dtype=np.double, order="C")
     cdef double[:] ys = np.array(data[:, 1], dtype=np.double, order="C")
@@ -47,7 +47,8 @@ def _grid_selftest(points, cell, radius, moves=0, seed=0):
     if len(xs) == 0:
         return 0
     return _gridSelftestCpp(
-        &xs[0], &ys[0], &zs[0], len(xs), float(cell), float(radius), int(moves), int(seed)
+        &xs[0], &ys[0], &zs[0], len(xs), float(cell), float(radius), int(moves), int(seed),
+        float(long_len)
     )
 
 
@@ -67,7 +68,7 @@ def getLinkingNumber(data1, data2, randomOffset=True):
     return L
 
 
-def mutualSimplify(data1, data2):
+def mutualSimplify(data1, data2, force_grid=0):
     """a weave.inline wrapper for polymer simplification code
     Calculates a simplified topologically equivalent polymer ring"""
 
@@ -90,7 +91,7 @@ def mutualSimplify(data1, data2):
     _mutualSimplifyCpp(
         &datax1[0], &datay1[0], &dataz1[0], N1,
         &datax2[0], &datay2[0], &dataz2[0], N2,
-        &ret[0])
+        &ret[0], int(force_grid))
 
     data1 = np.array([datax1, datay1, dataz1]).T
     data2 = np.array([datax2, datay2, dataz2]).T
@@ -98,7 +99,7 @@ def mutualSimplify(data1, data2):
     return data1[:ret[0]], data2[:ret[1]]
 
 
-def simplifyPolymer(data):
+def simplifyPolymer(data, force_grid=0):
     """a weave.inline wrapper for polymer simplification code
     Calculates a simplified topologically equivalent polymer ring"""
 
@@ -109,7 +110,7 @@ def simplifyPolymer(data):
     
     cdef int N = len(datax)
 
-    new_N = _simplifyCpp(&datax[0], &datay[0], &dataz[0], N)
+    new_N = _simplifyCpp(&datax[0], &datay[0], &dataz[0], N, int(force_grid))
 
     data = np.array([datax, datay, dataz]).T
 

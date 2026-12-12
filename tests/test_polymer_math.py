@@ -374,9 +374,10 @@ def _lk_bruteforce(a, b):
         t2 = (v1xp1[..., 2] - v1xp2[..., 2]) / v1xv2[..., 2]
     valid = (t1 >= 0) & (t1 <= 1) & (t2 >= 0) & (t2 <= 1)
     sign = np.where(v1xv2[..., 2] >= 0, 1, -1)
-    z1 = P1[..., 2] + t1 * V1[..., 2]
-    z2 = P2[..., 2] + t2 * V2[..., 2]
-    contrib = np.where(z1 >= z2, sign, -sign)
+    with np.errstate(invalid="ignore", over="ignore"):
+        z1 = P1[..., 2] + t1 * V1[..., 2]
+        z2 = P2[..., 2] + t2 * V2[..., 2]
+        contrib = np.where(z1 >= z2, sign, -sign)
     return int(np.where(valid, contrib, 0).sum()) // 2
 
 
@@ -455,16 +456,17 @@ class TestSimplificationCorrectness:
 
 
 class TestLinkingGrid:
-    """The projected-crossing sum must be bit-identical with the bbox grid."""
+    """The projected-crossing sum must match the brute-force port, including
+    degenerate projected pairs (ignored by both)."""
 
     def test_linking_matches_bruteforce(self):
         from polychrom.polymer_analyses import getLinkingNumber
 
         rng = np.random.default_rng(0)
         # large enough to take the grid path (K >= 256)
-        for _ in range(2):
-            a = rng.normal(size=(260, 3))
-            b = rng.normal(size=(270, 3))
+        for _ in range(5):
+            a = rng.normal(size=(270, 3))
+            b = rng.normal(size=(260, 3))
             assert getLinkingNumber(a, b, simplify=False, randomOffset=False) == _lk_bruteforce(a, b)
         # small pairs take the full scan
         for _ in range(20):
@@ -485,9 +487,43 @@ class TestLinkingGrid:
         b[-1] = b[0] + np.array([1e6, 1e6, 0.0])
         assert getLinkingNumber(a, b, simplify=False, randomOffset=False) == _lk_bruteforce(a, b)
 
+    def test_linking_degenerate_projection_matches_full_scan(self):
+        from polychrom.polymer_analyses import getLinkingNumber
+        from polychrom.starting_conformations import grow_cubic
+
+        # axis-aligned lattice rings: many projected segments are parallel, so
+        # the zero/NaN denominator path is exercised with the default-offset
+        # randomOffset=False
+        np.random.seed(0)
+        a = np.array(grow_cubic(260, 9), dtype=float)
+        np.random.seed(1)
+        b = np.array(grow_cubic(260, 9), dtype=float) + 100.0
+        assert getLinkingNumber(a, b, simplify=False, randomOffset=False) == _lk_bruteforce(a, b)
+
+    def test_linking_grid_extreme_offset_does_not_hang(self):
+        from polychrom.polymer_analyses import getLinkingNumber
+
+        rng = np.random.default_rng(0)
+        a = rng.normal(size=(300, 3))
+        t = np.linspace(0, 2 * np.pi, 300, endpoint=False)
+        b = np.column_stack([1e-8 * np.cos(t), 1e-8 * np.sin(t), np.zeros_like(t)])
+        b[-1] = np.array([-1e11, 0.0, 0.0])  # index/cell ~2.5e20 before the guard
+        assert isinstance(getLinkingNumber(a, b, simplify=False, randomOffset=False), int)
+
+    def test_three_by_n_input_is_transposed(self):
+        from polychrom.polymer_analyses import getLinkingNumber
+
+        rng = np.random.default_rng(0)
+        a = rng.normal(size=(4, 3))
+        b = rng.normal(size=(5, 3))
+        assert getLinkingNumber(a, b, simplify=False, randomOffset=False) == getLinkingNumber(
+            a.T, b.T, simplify=False, randomOffset=False
+        )
+
 
 class TestGrid:
-    """The candidate grid is a conservative superset of the distance filter."""
+    """The candidate grid loses no segment within the query radius; overflow
+    segments are always scanned (like production)."""
 
     def test_grid_candidates_complete_after_moves(self):
         from polychrom import _polymer_math as pm
@@ -496,6 +532,16 @@ class TestGrid:
         for _ in range(10):
             pts = rng.normal(size=(300, 3)) * 5
             assert pm._grid_selftest(pts, cell=1.0, radius=2.0, moves=50, seed=1) == 0
+
+    def test_grid_overflow_and_moves(self):
+        from polychrom import _polymer_math as pm
+
+        rng = np.random.default_rng(2)
+        for _ in range(5):
+            pts = rng.normal(size=(300, 3)) * 5
+            lens = np.linalg.norm(np.roll(pts, -1, axis=0) - pts, axis=1)
+            long_len = float(np.median(lens) * 0.5)  # many segments overflow
+            assert pm._grid_selftest(pts, cell=1.0, radius=2.0, moves=50, seed=1, long_len=long_len) == 0
 
     def test_grid_degenerate(self):
         from polychrom import _polymer_math as pm
@@ -507,3 +553,36 @@ class TestGrid:
         assert pm._grid_selftest(big, cell=1e8, radius=2e8) == 0
         tiny = np.random.default_rng(2).normal(size=(50, 3)) * 1e-9
         assert pm._grid_selftest(tiny, cell=1e-9, radius=2e-9) == 0
+        huge = np.random.default_rng(3).normal(size=(50, 3)) * 1e18
+        assert pm._grid_selftest(huge, cell=1.0, radius=2.0) == 0
+        minuscule = np.random.default_rng(4).normal(size=(50, 3)) * 1e-18
+        assert pm._grid_selftest(minuscule, cell=1e-18, radius=2e-18) == 0
+
+
+class TestForcedGridTopology:
+    """Force the candidate grid on rings that would normally take the sparse
+    distance skip, and check that topology is still preserved."""
+
+    def test_forced_grid_simplify_preserves_trefoil(self):
+        from polychrom import _polymer_math as pm
+        from polychrom.polymer_analyses import alexander_invariants
+
+        knot = create_trefoil_knot(n_points=200)
+        assert alexander_invariants(knot, simplify=False, rng=np.random.default_rng(0)) == (3, 7)
+        simplified = pm.simplifyPolymer(knot, force_grid=1)
+        simplified = simplified + np.random.default_rng(1).normal(scale=1e-9, size=simplified.shape)
+        assert alexander_invariants(simplified, simplify=False, rng=np.random.default_rng(2)) == (3, 7)
+
+    def test_forced_grid_mutual_preserves_hopf(self):
+        from polychrom import _polymer_math as pm
+        from polychrom.polymer_analyses import getLinkingNumber
+
+        a, b = create_hopf_link(n_points=100)
+        before = getLinkingNumber(a, b, simplify=False, randomOffset=True)
+        for _ in range(50):
+            la, lb = len(a), len(b)
+            a, b = pm.mutualSimplify(a, b, force_grid=1)
+            b, a = pm.mutualSimplify(b, a, force_grid=1)
+            if len(a) == la and len(b) == lb:
+                break
+        assert getLinkingNumber(a, b, simplify=False, randomOffset=True) == before

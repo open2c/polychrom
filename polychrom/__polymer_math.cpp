@@ -57,7 +57,10 @@ long int intersectValue(double *p1, double *v1, double *p2, double *v2) {
     double *v1xp1 = cross(v1,p1), *v1xp2 = cross(v1,p2), *v1xv2 = cross(v1,v2);
     double t1 = (v2xp2[2]-v2xp1[2])/v2xv1[2];
     double t2 = (v1xp1[2]-v1xp2[2])/v1xv2[2];
-    if(t1<0 || t1>1 || t2<0 || t2>1) {
+    // Reject out-of-range and non-finite parameters. The negated form also
+    // rejects NaN: a degenerate projected pair (parallel/collinear segments)
+    // must not be counted as a crossing with an arbitrary sign.
+    if(!(t1 >= 0 && t1 <= 1 && t2 >= 0 && t2 <= 1)) {
         delete[] v2xp2; delete[] v2xp1; delete[] v2xv1; delete[] v1xp1; delete[] v1xp2; delete[] v1xv2;
         return 0;
     }
@@ -156,7 +159,11 @@ int intersect(point t1,point t2,point t3,point r1,point r2) {
 // cannot inflate the cell size for the whole polygon.
 
 static inline long long cellIndex(double x, double cell) {
-    return (long long)floor(x / cell);
+    double q = floor(x / cell);
+    if (!std::isfinite(q)) return 0;
+    if (q > 4e18) q = 4e18;
+    if (q < -4e18) q = -4e18;
+    return (long long)q;
 }
 
 static inline unsigned long long cellKey(long long ix, long long iy, long long iz) {
@@ -198,17 +205,24 @@ struct Grid3D {
         }
     }
 
+    // Raise the length bound for a gridded segment whose start did not move.
+    // Callers pass only lengths <= longLen; longer ones must use move() so
+    // they are reclassified into the overflow list.
     void noteLength(double len) {
         if (len > maxGridLen) maxGridLen = len;
     }
 
+    // Move a gridded start to its current cell (or to overflow if its segment
+    // is now longer than the grid bound).  The two incident segments of a
+    // deleted vertex can each grow to at most maxdist/2, so the length must be
+    // reclassified here rather than folded into maxGridLen.
     void move(int idx, const point& p, double len) {
         if (isOverflow[idx]) return;  // already scanned on every query
         unsigned long long oldKey = keyOf[idx];
         vector<int>& oldBucket = buckets[oldKey];
         oldBucket.erase(std::remove(oldBucket.begin(), oldBucket.end(), idx), oldBucket.end());
         if (oldBucket.empty()) buckets.erase(oldKey);
-        if (len > longLen) {  // a mutation can lengthen a segment up to longLen bound
+        if (len > longLen) {
             isOverflow[idx] = 1;
             overflow.push_back(idx);
             return;
@@ -242,7 +256,7 @@ struct Grid3D {
 };
 
 int _gridSelftestCpp(double *datax, double *datay, double *dataz, int N,
-                     double cell, double radius, int moves, int seed) {
+                     double cell, double radius, int moves, int seed, double longLen) {
     if (N <= 0 || cell <= 0 || radius < 0) return 0;
     vector<point> p(N);
     for (int i = 0; i < N; i++) {
@@ -251,19 +265,21 @@ int _gridSelftestCpp(double *datax, double *datay, double *dataz, int N,
         p[i].z = dataz[i];
     }
     Grid3D g;
-    g.build(N, p, cell, 1e300);
+    g.build(N, p, cell, longLen > 0 ? longLen : 1e300);
     unsigned int st = (unsigned int)seed + 1u;
     for (int t = 0; t < moves && N >= 3; t++) {
         st = st * 1664525u + 1013904223u;
         int m = 1 + (int)(st % (unsigned int)(N - 2));
         p[m] = (p[m - 1] + p[m + 1]) * 0.5;
-        g.move(m, p[m], 0.0);
+        g.move(m, p[m], dist(p[m], p[(m + 1) % N]));
     }
     int missing = 0;
     vector<int> out;
     for (int j = 0; j < N; j++) {
         out.clear();
         g.query(p[j], radius, out);
+        // production scans overflow unconditionally; mirror that here
+        for (size_t oi = 0; oi < g.overflow.size(); oi++) out.push_back(g.overflow[oi]);
         std::sort(out.begin(), out.end());
         out.erase(std::unique(out.begin(), out.end()), out.end());
         for (int k = 0; k < N; k++) {
@@ -290,14 +306,27 @@ struct Grid2D {
     }
 
     void insertSeg(const point& a, const point& b, int idx) {
+        if (!std::isfinite(cell) || cell <= 0) { overflow.push_back(idx); return; }
         double minx = min(a.x, b.x) - eps, maxx = max(a.x, b.x) + eps;
         double miny = min(a.y, b.y) - eps, maxy = max(a.y, b.y) + eps;
-        long long x0 = (long long)floor(minx / cell), x1 = (long long)floor(maxx / cell);
-        long long y0 = (long long)floor(miny / cell), y1 = (long long)floor(maxy / cell);
-        if ((double)(x1 - x0 + 1) * (double)(y1 - y0 + 1) > 16.0) {
+        if (!std::isfinite(minx) || !std::isfinite(maxx) ||
+            !std::isfinite(miny) || !std::isfinite(maxy)) {
             overflow.push_back(idx);
             return;
         }
+        // Check the span and the absolute index in double before casting: a
+        // finite segment can still map far outside the int64 range (e.g.
+        // coordinate 1e11 with cell 4e-10), and casting is undefined.
+        double sx = (maxx - minx) / cell, sy = (maxy - miny) / cell;
+        double fx0 = floor(minx / cell), fx1 = floor(maxx / cell);
+        double fy0 = floor(miny / cell), fy1 = floor(maxy / cell);
+        if (!std::isfinite(sx) || !std::isfinite(sy) || (sx + 1.0) * (sy + 1.0) > 16.0 ||
+            fabs(fx0) > 4e18 || fabs(fx1) > 4e18 || fabs(fy0) > 4e18 || fabs(fy1) > 4e18) {
+            overflow.push_back(idx);
+            return;
+        }
+        long long x0 = (long long)fx0, x1 = (long long)fx1;
+        long long y0 = (long long)fy0, y1 = (long long)fy1;
         for (long long x = x0; x <= x1; x++) {
             for (long long y = y0; y <= y1; y++) {
                 buckets[cell2Key(x, y)].push_back(idx);
@@ -308,11 +337,20 @@ struct Grid2D {
     // false means the query box is too large: the caller should scan everything
     bool querySeg(const point& a, const point& b, vector<int>& out,
                   vector<int>& seen, int stamp) const {
+        if (!std::isfinite(cell) || cell <= 0) return false;
         double minx = min(a.x, b.x) - eps, maxx = max(a.x, b.x) + eps;
         double miny = min(a.y, b.y) - eps, maxy = max(a.y, b.y) + eps;
-        long long x0 = (long long)floor(minx / cell), x1 = (long long)floor(maxx / cell);
-        long long y0 = (long long)floor(miny / cell), y1 = (long long)floor(maxy / cell);
-        if ((double)(x1 - x0 + 1) * (double)(y1 - y0 + 1) > 16.0) return false;
+        if (!std::isfinite(minx) || !std::isfinite(maxx) ||
+            !std::isfinite(miny) || !std::isfinite(maxy)) return false;
+        double sx = (maxx - minx) / cell, sy = (maxy - miny) / cell;
+        double fx0 = floor(minx / cell), fx1 = floor(maxx / cell);
+        double fy0 = floor(miny / cell), fy1 = floor(maxy / cell);
+        if (!std::isfinite(sx) || !std::isfinite(sy) || (sx + 1.0) * (sy + 1.0) > 16.0 ||
+            fabs(fx0) > 4e18 || fabs(fx1) > 4e18 || fabs(fy0) > 4e18 || fabs(fy1) > 4e18) {
+            return false;
+        }
+        long long x0 = (long long)fx0, x1 = (long long)fx1;
+        long long y0 = (long long)fy0, y1 = (long long)fy1;
         for (long long x = x0; x <= x1; x++) {
             for (long long y = y0; y <= y1; y++) {
                 unordered_map<unsigned long long, vector<int> >::const_iterator it =
@@ -450,7 +488,7 @@ long int _getLinkingNumberCpp(int M, double *olddata, int N) {
 void _mutualSimplifyCpp ( 
     double *datax1, double *datay1, double *dataz1, int N1,
     double *datax2, double *datay2, double *dataz2, int N2,
-    long *ret
+    long *ret, int forceGrid
     )
  {
     int M = 0;
@@ -471,6 +509,7 @@ void _mutualSimplifyCpp (
 
     ret[0] = N1;
     ret[1] = N2;
+    // Returns before the jitter loops: a triangle consumes no rand() draws.
     if (N1 <= 3) return;  // a triangle is the minimal closed polygon
 
     position1=vector<point>(N1);
@@ -531,7 +570,7 @@ void _mutualSimplifyCpp (
                     for (int kk = 0; kk < N2; kk++) if (dist(position1[sj],position2[kk]) <= R) cnt++;
                     totalCand += cnt;
                     }
-                if (totalCand >= 8LL * samples)
+                if (forceGrid != 0 || totalCand >= 8LL * samples)
                     {
                     grid1.build(N1, position1, 2.0 * lgrid, longLen);
                     grid2.build(N2, position2, 2.0 * lgrid, longLen);
@@ -665,7 +704,9 @@ void _mutualSimplifyCpp (
             position1[j] = (position1[j-1] + position1[j+1])* 0.5;
             if (useGrid)
                 {
-                grid1.noteLength(dist(position1[j-1], position1[j]));
+                double lenPrev = dist(position1[j-1], position1[j]);
+                if (lenPrev > grid1.longLen) grid1.move(j-1, position1[j-1], lenPrev);
+                else grid1.noteLength(lenPrev);
                 grid1.move(j, position1[j], dist(position1[j], position1[j+1]));
                 }
             //printf("%d will be deleted at %d\n",j,k);
@@ -715,7 +756,7 @@ void _mutualSimplifyCpp (
 }
 
 
-int _simplifyCpp (double *datax, double *datay, double *dataz, int N) 
+int _simplifyCpp (double *datax, double *datay, double *dataz, int N, int forceGrid) 
 {
     int M = 0;
     int k1;
@@ -755,7 +796,7 @@ int _simplifyCpp (double *datax, double *datay, double *dataz, int N)
         bool useGrid = false;
         Grid3D grid;
         vector<int> cand;
-        if (!gridRejected && N >= 256 && maxdist > 0)
+        if (((forceGrid != 0) || (!gridRejected && N >= 256)) && maxdist > 0)
             {
             vector<double> lens(N);
             for (i = 0; i < N; i++) lens[i] = dist(position[i], position[(i+1)%N]);
@@ -772,7 +813,7 @@ int _simplifyCpp (double *datax, double *datay, double *dataz, int N)
                     // The distance skip is already near-linear on smooth, sparse
                     // rings (e.g. a tight torus knot); the grid pays off when a
                     // vertex has many local neighbours (melt/lattice density).
-                    // Sample 16 vertices: fewer than ~12 candidates means the
+                    // Sample 4 vertices: fewer than ~8 candidates means the
                     // linear skip is the better path.
                     int samples = min(4, N);
                     long long totalCand = 0;
@@ -785,7 +826,7 @@ int _simplifyCpp (double *datax, double *datay, double *dataz, int N)
                         for (int kk = 0; kk < N; kk++) if (dist(position[sj],position[kk]) <= R) cnt++;
                         totalCand += cnt;
                         }
-                    if (totalCand >= 8LL * samples)
+                    if (forceGrid != 0 || totalCand >= 8LL * samples)
                         {
                         grid.build(N, position, 2.0 * lgrid, longLen);
                         if ((int)grid.overflow.size() <= 64) useGrid = true;
@@ -882,7 +923,9 @@ int _simplifyCpp (double *datax, double *datay, double *dataz, int N)
             position[j] = (position[j-1] + position[j+1])* 0.5;
             if (useGrid)
                 {
-                grid.noteLength(dist(position[j-1], position[j]));
+                double lenPrev = dist(position[j-1], position[j]);
+                if (lenPrev > grid.longLen) grid.move(j-1, position[j-1], lenPrev);
+                else grid.noteLength(lenPrev);
                 grid.move(j, position[j], dist(position[j], position[j+1]));
                 }
             //printf("%d will be deleted at %d\n",j,k);
