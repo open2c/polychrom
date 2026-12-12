@@ -362,6 +362,48 @@ void _mutualSimplifyCpp (
     for (i=0;i<N1;i++) todelete1[i] == -2;
     for (i=0;i<N2;i++) todelete2[i] == -2;
 
+    // Conservative candidate grids over both rings (see _simplifyCpp).
+    bool useGrid = false;
+    Grid3D grid1, grid2;
+    vector<int> cand1, cand2;
+    if (N2 > 0)
+        {
+        int total = N1 + N2;
+        vector<double> lens(total);
+        for (i=0;i<N1;i++) lens[i] = dist(position1[i], position1[(i+1)%N1]);
+        for (i=0;i<N2;i++) lens[N1+i] = dist(position2[i], position2[(i+1)%N2]);
+        vector<double> sorted(lens);
+        std::nth_element(sorted.begin(), sorted.begin() + total/2, sorted.end());
+        double median = sorted[total/2];
+        double longLen = 2.0 * median;
+        if (longLen > 0)
+            {
+            double lgrid = 0;
+            for (i = 0; i < total; i++) if (lens[i] <= longLen && lens[i] > lgrid) lgrid = lens[i];
+            if (lgrid > 0)
+                {
+                int samples = min(4, N1);
+                long long totalCand = 0;
+                for (int si = 0; si < samples; si++)
+                    {
+                    int sj = 1 + (int)((long long)si * (N1 - 2) / samples);
+                    double inc = max(dist(position1[sj],position1[sj-1]), dist(position1[sj],position1[sj+1]));
+                    double R = inc + lgrid;
+                    int cnt = 0;
+                    for (int kk = 0; kk < N1; kk++) if (dist(position1[sj],position1[kk]) <= R) cnt++;
+                    for (int kk = 0; kk < N2; kk++) if (dist(position1[sj],position2[kk]) <= R) cnt++;
+                    totalCand += cnt;
+                    }
+                if (totalCand >= 8LL * samples)
+                    {
+                    grid1.build(N1, position1, 2.0 * lgrid, longLen);
+                    grid2.build(N2, position2, 2.0 * lgrid, longLen);
+                    if ((int)(grid1.overflow.size() + grid2.overflow.size()) <= 64) useGrid = true;
+                    }
+                }
+            }
+        }
+
     for (int ttt = 0; ttt < 1; ttt++)
         {
         turn++;
@@ -373,44 +415,103 @@ void _mutualSimplifyCpp (
             {
 
             breakflag = false; //by default we delete thing
-            for (k=0;k<N1;k++)  //going over all triangles to check
+            bool scanned = false;
+
+            if (useGrid)
                 {
-                if (k < j-2 || k > j+1)
+                double inc = max(dist(position1[j],position1[j-1]), dist(position1[j],position1[j+1]));
+                double Rtol = (inc + max(grid1.maxGridLen, grid2.maxGridLen)) * (1 + 1e-12) + 1e-15;
+                long long q = (grid1.cell > 0) ? (long long)ceil(Rtol / grid1.cell) : 99;
+                if (q <= 2)
                     {
-                    if (k < N1 - 1) k1 = k + 1;
-                    else k1 = 0;
-                    sum = intersect(position1[j-1],position1[j],position1[
-                        j+1],position1[k],position1[k1]);
-                    if (sum!=0)
+                    cand1.clear();
+                    cand2.clear();
+                    grid1.query(position1[j], Rtol, cand1);
+                    for (size_t oi = 0; oi < grid1.overflow.size(); oi++) cand1.push_back(grid1.overflow[oi]);
+                    grid2.query(position1[j], Rtol, cand2);
+                    for (size_t oi = 0; oi < grid2.overflow.size(); oi++) cand2.push_back(grid2.overflow[oi]);
+                    std::sort(cand1.begin(), cand1.end());
+                    cand1.erase(std::unique(cand1.begin(), cand1.end()), cand1.end());
+                    std::sort(cand2.begin(), cand2.end());
+                    cand2.erase(std::unique(cand2.begin(), cand2.end()), cand2.end());
+                    for (size_t ci = 0; ci < cand1.size(); ci++)
                         {
-                        //printf("intersection at %d,%d\n",j,k);
-                        breakflag = true; //keeping thing
-                        break;
+                        k = cand1[ci];
+                        if (k < j-2 || k > j+1)
+                            {
+                            if (dist(position1[j], position1[k]) <= Rtol)
+                                {
+                                if (k < N1 - 1) k1 = k + 1;
+                                else k1 = 0;
+                                sum = intersect(position1[j-1],position1[j],position1[j+1],position1[k],position1[k1]);
+                                if (sum != 0) { breakflag = true; break; }
+                                }
+                            }
                         }
+                    if (!breakflag)
+                        {
+                        for (size_t ci = 0; ci < cand2.size(); ci++)
+                            {
+                            k = cand2[ci];
+                            if (dist(position1[j], position2[k]) <= Rtol)
+                                {
+                                if (k < N2 - 1) k1 = k + 1;
+                                else k1 = 0;
+                                sum = intersect(position1[j-1],position1[j],position1[j+1],position2[k],position2[k1]);
+                                if (sum != 0) { breakflag = true; break; }
+                                }
+                            }
+                        }
+                    scanned = true;
                     }
                 }
 
-            if (breakflag == false)
-            {
-            for (k=0;k<N2;k++)  //going over all triangles to check
+            if (!scanned)
                 {
-                    if (k < N2 - 1) k1 = k + 1;
-                    else k1 = 0;
-                    sum = intersect(position1[j-1],position1[j],position1[
-                        j+1],position2[k],position2[k1]);
-                    if (sum!=0)
+                for (k=0;k<N1;k++)  //going over all triangles to check
+                    {
+                    if (k < j-2 || k > j+1)
                         {
-                        //printf("crossintersection at %d,%d\n",j,k);
-                        breakflag = true; //keeping thing
-                        break;
+                        if (k < N1 - 1) k1 = k + 1;
+                        else k1 = 0;
+                        sum = intersect(position1[j-1],position1[j],position1[
+                            j+1],position1[k],position1[k1]);
+                        if (sum!=0)
+                            {
+                            //printf("intersection at %d,%d\n",j,k);
+                            breakflag = true; //keeping thing
+                            break;
+                            }
                         }
+                    }
+
+                if (breakflag == false)
+                {
+                for (k=0;k<N2;k++)  //going over all triangles to check
+                    {
+                        if (k < N2 - 1) k1 = k + 1;
+                        else k1 = 0;
+                        sum = intersect(position1[j-1],position1[j],position1[
+                            j+1],position2[k],position2[k1]);
+                        if (sum!=0)
+                            {
+                            //printf("crossintersection at %d,%d\n",j,k);
+                            breakflag = true; //keeping thing
+                            break;
+                            }
+                    }
+                 }
                 }
-             }
 
             if (breakflag ==false)
             {
             todelete1[M++] = j;
             position1[j] = (position1[j-1] + position1[j+1])* 0.5;
+            if (useGrid)
+                {
+                grid1.noteLength(dist(position1[j-1], position1[j]));
+                grid1.move(j, position1[j], dist(position1[j], position1[j+1]));
+                }
             //printf("%d will be deleted at %d\n",j,k);
             j++;
             //break;
