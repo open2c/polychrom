@@ -275,6 +275,63 @@ int _gridSelftestCpp(double *datax, double *datay, double *dataz, int N,
     return missing;
 }
 
+// 2D bounding-box grid for the projected crossing sum. Two projected segments
+// can only cross if their axis-aligned bboxes overlap (DESIGN.md lemma D), so
+// indexing ring-2 bboxes loses no crossing pair.
+
+struct Grid2D {
+    double cell;
+    double eps;
+    unordered_map<unsigned long long, vector<int> > buckets;
+    vector<int> overflow;
+
+    static unsigned long long cell2Key(long long ix, long long iy) {
+        return (unsigned long long)ix * 73856093ULL ^ (unsigned long long)iy * 19349663ULL;
+    }
+
+    void insertSeg(const point& a, const point& b, int idx) {
+        double minx = min(a.x, b.x) - eps, maxx = max(a.x, b.x) + eps;
+        double miny = min(a.y, b.y) - eps, maxy = max(a.y, b.y) + eps;
+        long long x0 = (long long)floor(minx / cell), x1 = (long long)floor(maxx / cell);
+        long long y0 = (long long)floor(miny / cell), y1 = (long long)floor(maxy / cell);
+        if ((double)(x1 - x0 + 1) * (double)(y1 - y0 + 1) > 16.0) {
+            overflow.push_back(idx);
+            return;
+        }
+        for (long long x = x0; x <= x1; x++) {
+            for (long long y = y0; y <= y1; y++) {
+                buckets[cell2Key(x, y)].push_back(idx);
+            }
+        }
+    }
+
+    // false means the query box is too large: the caller should scan everything
+    bool querySeg(const point& a, const point& b, vector<int>& out,
+                  vector<int>& seen, int stamp) const {
+        double minx = min(a.x, b.x) - eps, maxx = max(a.x, b.x) + eps;
+        double miny = min(a.y, b.y) - eps, maxy = max(a.y, b.y) + eps;
+        long long x0 = (long long)floor(minx / cell), x1 = (long long)floor(maxx / cell);
+        long long y0 = (long long)floor(miny / cell), y1 = (long long)floor(maxy / cell);
+        if ((double)(x1 - x0 + 1) * (double)(y1 - y0 + 1) > 16.0) return false;
+        for (long long x = x0; x <= x1; x++) {
+            for (long long y = y0; y <= y1; y++) {
+                unordered_map<unsigned long long, vector<int> >::const_iterator it =
+                    buckets.find(cell2Key(x, y));
+                if (it != buckets.end()) {
+                    for (size_t t = 0; t < it->second.size(); t++) {
+                        int idx = it->second[t];
+                        if (seen[idx] != stamp) {
+                            seen[idx] = stamp;
+                            out.push_back(idx);
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    }
+};
+
 long int _getLinkingNumberCpp(int M, double *olddata, int N) {
     double **data = new double*[N];
     long int i,j;
@@ -286,17 +343,97 @@ long int _getLinkingNumberCpp(int M, double *olddata, int N) {
     }
 
     long int L = 0;
-    for(i=0;i<M;i++) {
-        for(j=M;j<N;j++) {
-            double *v1, *v2;
-            if(i<M-1) v1 = linearCombo(data[i+1],data[i],1,-1);
-            else v1 = linearCombo(data[0],data[M-1],1,-1);
-
-            if(j<N-1) v2 = linearCombo(data[j+1],data[j],1,-1);
-            else v2 = linearCombo(data[M],data[N-1],1,-1);
-            L+=intersectValue(data[i],v1,data[j],v2);
-            delete[] v1; delete[] v2;
+    int K = N - M;
+    bool useGrid = false;
+    Grid2D g2;
+    vector<int> seen(K > 0 ? K : 1, -1);
+    vector<int> cand;
+    if (K >= 256 && M > 0)
+        {
+        vector<double> sides(K);
+        double scale = 0;
+        for (i = 0; i < N; i++) for (int c = 0; c < 3; c++) scale = max(scale, fabs(data[i][c]));
+        for (j = 0; j < K; j++)
+            {
+            int jj = M + (int)j;
+            double *p = data[jj];
+            double *q = (jj < N - 1) ? data[jj + 1] : data[M];
+            sides[j] = max(fabs(p[0] - q[0]), fabs(p[1] - q[1]));
+            }
+        vector<double> sorted(sides);
+        std::nth_element(sorted.begin(), sorted.begin() + K / 2, sorted.end());
+        double cell = 2.0 * sorted[K / 2];
+        if (cell > 0)
+            {
+            g2.cell = cell;
+            g2.eps = 1e-12 * (1 + scale);
+            for (j = 0; j < K; j++)
+                {
+                int jj = M + (int)j;
+                double *p = data[jj];
+                double *q = (jj < N - 1) ? data[jj + 1] : data[M];
+                point a, b;
+                a.x = p[0]; a.y = p[1]; a.z = p[2];
+                b.x = q[0]; b.y = q[1]; b.z = q[2];
+                g2.insertSeg(a, b, (int)j);
+                }
+            if ((int)g2.overflow.size() <= 64) useGrid = true;
+            }
         }
+
+    int stamp = 0;
+    for(i=0;i<M;i++) {
+        double *v1;
+        if(i<M-1) v1 = linearCombo(data[i+1],data[i],1,-1);
+        else v1 = linearCombo(data[0],data[M-1],1,-1);
+
+        if (useGrid)
+            {
+            double *b = (i < M - 1) ? data[i + 1] : data[0];
+            point pa, pb;
+            pa.x = data[i][0]; pa.y = data[i][1]; pa.z = data[i][2];
+            pb.x = b[0]; pb.y = b[1]; pb.z = b[2];
+            cand.clear();
+            stamp++;
+            if (g2.querySeg(pa, pb, cand, seen, stamp))
+                {
+                for (size_t oi = 0; oi < g2.overflow.size(); oi++)
+                    {
+                    int idx = g2.overflow[oi];
+                    if (seen[idx] != stamp) { seen[idx] = stamp; cand.push_back(idx); }
+                    }
+                for (size_t ci = 0; ci < cand.size(); ci++)
+                    {
+                    int jj = M + cand[ci];
+                    double *v2;
+                    if(jj<N-1) v2 = linearCombo(data[jj+1],data[jj],1,-1);
+                    else v2 = linearCombo(data[M],data[N-1],1,-1);
+                    L += intersectValue(data[i],v1,data[jj],v2);
+                    delete[] v2;
+                    }
+                }
+            else
+                {
+                for(j=M;j<N;j++) {
+                    double *v2;
+                    if(j<N-1) v2 = linearCombo(data[j+1],data[j],1,-1);
+                    else v2 = linearCombo(data[M],data[N-1],1,-1);
+                    L+=intersectValue(data[i],v1,data[j],v2);
+                    delete[] v2;
+                }
+                }
+            }
+        else
+            {
+            for(j=M;j<N;j++) {
+                double *v2;
+                if(j<N-1) v2 = linearCombo(data[j+1],data[j],1,-1);
+                else v2 = linearCombo(data[M],data[N-1],1,-1);
+                L+=intersectValue(data[i],v1,data[j],v2);
+                delete[] v2;
+            }
+            }
+        delete[] v1;
     }
 
     for(i=0;i<N;i++) delete[] data[i];

@@ -360,30 +360,24 @@ class TestAlexanderInvariants:
 
 
 def _lk_bruteforce(a, b):
-    """Python port of __polymer_math.cpp intersectValue over all pairs; L/2."""
+    """Vectorized port of __polymer_math.cpp intersectValue over all pairs; L/2."""
     a = np.asarray(a, float)
     b = np.asarray(b, float)
-    M, K = len(a), len(b)
-    total = 0
-    for i in range(M):
-        p1 = a[i]
-        v1 = a[i + 1] - a[i] if i < M - 1 else a[0] - a[M - 1]
-        for j in range(K):
-            p2 = b[j]
-            v2 = b[j + 1] - b[j] if j < K - 1 else b[0] - b[K - 1]
-            v2xp2, v2xp1, v2xv1 = np.cross(v2, p2), np.cross(v2, p1), np.cross(v2, v1)
-            v1xp1, v1xp2, v1xv2 = np.cross(v1, p1), np.cross(v1, p2), np.cross(v1, v2)
-            if v2xv1[2] == 0 or v1xv2[2] == 0:
-                continue
-            t1 = (v2xp2[2] - v2xp1[2]) / v2xv1[2]
-            t2 = (v1xp1[2] - v1xp2[2]) / v1xv2[2]
-            if not (0 <= t1 <= 1) or not (0 <= t2 <= 1):
-                continue
-            x = 1 if v1xv2[2] >= 0 else -1
-            z1 = (p1 + t1 * v1)[2]
-            z2 = (p2 + t2 * v2)[2]
-            total += x if z1 >= z2 else -x
-    return int(total // 2)
+    p1, v1 = a, np.roll(a, -1, axis=0) - a
+    p2, v2 = b, np.roll(b, -1, axis=0) - b
+    P1, V1 = p1[:, None, :], v1[:, None, :]
+    P2, V2 = p2[None, :, :], v2[None, :, :]
+    v2xp2, v2xp1, v2xv1 = np.cross(V2, P2), np.cross(V2, P1), np.cross(V2, V1)
+    v1xp1, v1xp2, v1xv2 = np.cross(V1, P1), np.cross(V1, P2), np.cross(V1, V2)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t1 = (v2xp2[..., 2] - v2xp1[..., 2]) / v2xv1[..., 2]
+        t2 = (v1xp1[..., 2] - v1xp2[..., 2]) / v1xv2[..., 2]
+    valid = (t1 >= 0) & (t1 <= 1) & (t2 >= 0) & (t2 <= 1)
+    sign = np.where(v1xv2[..., 2] >= 0, 1, -1)
+    z1 = P1[..., 2] + t1 * V1[..., 2]
+    z2 = P2[..., 2] + t2 * V2[..., 2]
+    contrib = np.where(z1 >= z2, sign, -sign)
+    return int(np.where(valid, contrib, 0).sum()) // 2
 
 
 class TestNx3Convention:
@@ -458,6 +452,38 @@ class TestSimplificationCorrectness:
         b = np.array(grow_cubic(500, 11), dtype=float) + np.array([100.0, 0, 0])
         ra, rb = mutualSimplify(a, b)
         assert len(ra) >= 3 and len(rb) >= 3
+
+
+class TestLinkingGrid:
+    """The projected-crossing sum must be bit-identical with the bbox grid."""
+
+    def test_linking_matches_bruteforce(self):
+        from polychrom.polymer_analyses import getLinkingNumber
+
+        rng = np.random.default_rng(0)
+        # large enough to take the grid path (K >= 256)
+        for _ in range(2):
+            a = rng.normal(size=(260, 3))
+            b = rng.normal(size=(270, 3))
+            assert getLinkingNumber(a, b, simplify=False, randomOffset=False) == _lk_bruteforce(a, b)
+        # small pairs take the full scan
+        for _ in range(20):
+            n, k = int(rng.integers(8, 40)), int(rng.integers(8, 40))
+            a = rng.normal(size=(n, 3))
+            b = rng.normal(size=(k, 3))
+            assert getLinkingNumber(a, b, simplify=False, randomOffset=False) == _lk_bruteforce(a, b)
+
+    def test_linking_grid_degenerate_and_long_bbox(self):
+        from polychrom.polymer_analyses import getLinkingNumber
+
+        rng = np.random.default_rng(1)
+        a = rng.normal(size=(260, 3))
+        b = np.zeros((260, 3))  # all points identical: cell size 0
+        assert getLinkingNumber(a, b, simplify=False, randomOffset=False) == 0
+        # one very long projected edge must go through the overflow path
+        b = rng.normal(size=(260, 3))
+        b[-1] = b[0] + np.array([1e6, 1e6, 0.0])
+        assert getLinkingNumber(a, b, simplify=False, randomOffset=False) == _lk_bruteforce(a, b)
 
 
 class TestGrid:
