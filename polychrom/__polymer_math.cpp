@@ -57,9 +57,7 @@ long int intersectValue(double *p1, double *v1, double *p2, double *v2) {
     double *v1xp1 = cross(v1,p1), *v1xp2 = cross(v1,p2), *v1xv2 = cross(v1,v2);
     double t1 = (v2xp2[2]-v2xp1[2])/v2xv1[2];
     double t2 = (v1xp1[2]-v1xp2[2])/v1xv2[2];
-    // Reject out-of-range and non-finite parameters. The negated form also
-    // rejects NaN: a degenerate projected pair (parallel/collinear segments)
-    // must not be counted as a crossing with an arbitrary sign.
+    // Reject non-finite/out-of-range parameters (negated form also rejects NaN).
     if(!(t1 >= 0 && t1 <= 1 && t2 >= 0 && t2 <= 1)) {
         delete[] v2xp2; delete[] v2xp1; delete[] v2xv1; delete[] v1xp1; delete[] v1xp2; delete[] v1xv2;
         return 0;
@@ -149,14 +147,7 @@ int intersect(point t1,point t2,point t3,point r1,point r2) {
 
 
 
-// ---- uniform grid over segment start points --------------------------------
-//
-// Conservative candidate lookup for triangle-vs-segment tests. A segment that
-// intersects the deletion triangle has its start within
-//   R = max(|p[j]-p[j-1]|, |p[j]-p[j+1]|) + (longest gridded segment)
-// of the triangle apex (DESIGN.md, lemmas A/B). Segments longer than longLen
-// go to an overflow list that is scanned on every query, so one long edge
-// cannot inflate the cell size for the whole polygon.
+// Uniform grid over segment starts; overflow segments are scanned every query.
 
 static inline long long cellIndex(double x, double cell) {
     double q = floor(x / cell);
@@ -208,17 +199,12 @@ struct Grid3D {
         }
     }
 
-    // Raise the length bound for a gridded segment whose start did not move.
-    // Callers pass only lengths <= longLen; longer ones must use move() so
-    // they are reclassified into the overflow list.
+    // Raise the length bound; len <= longLen.
     void noteLength(double len) {
         if (len > maxGridLen) maxGridLen = len;
     }
 
-    // Move a gridded start to its current cell (or to overflow if its segment
-    // is now longer than the grid bound).  The two incident segments of a
-    // deleted vertex can each grow to at most maxdist/2, so the length must be
-    // reclassified here rather than folded into maxGridLen.
+    // Move a start; reclassify to overflow if the segment exceeds longLen.
     void move(int idx, const point& p, double len) {
         if (isOverflow[idx]) return;  // already scanned on every query
         unsigned long long oldKey = keyOf[idx];
@@ -238,10 +224,7 @@ struct Grid3D {
         buckets[k].push_back(idx);
     }
 
-    // false means the query block is too large (or the ratio is not finite);
-    // the caller falls back to a full scan. The ratio is checked in double
-    // before any integer cast: a finite radius/cell above 2^63 is undefined
-    // and would otherwise turn into LLONG_MIN, which passes a q <= 2 test.
+    // False if the block is too large; ratio checked in double before casts.
     bool query(const point& c, double radius, vector<int>& out) const {
         if (!(cell > 0)) return false;
         double qd = ceil(radius / cell);
@@ -288,11 +271,8 @@ int _gridSelftestCpp(double *datax, double *datay, double *dataz, int N,
     for (int j = 0; j < N; j++) {
         out.clear();
         if (!g.query(p[j], radius, out)) {
-            // The query block is infeasible (mixed scales): mirror the
-            // production fallback by testing everything.
-            for (int k = 0; k < N; k++) out.push_back(k);
+            for (int k = 0; k < N; k++) out.push_back(k);  // full-scan fallback
         }
-        // production scans overflow unconditionally; mirror that here
         for (size_t oi = 0; oi < g.overflow.size(); oi++) out.push_back(g.overflow[oi]);
         std::sort(out.begin(), out.end());
         out.erase(std::unique(out.begin(), out.end()), out.end());
@@ -305,9 +285,7 @@ int _gridSelftestCpp(double *datax, double *datay, double *dataz, int N,
     return missing;
 }
 
-// 2D bounding-box grid for the projected crossing sum. Two projected segments
-// can only cross if their axis-aligned bboxes overlap (DESIGN.md lemma D), so
-// indexing ring-2 bboxes loses no crossing pair.
+// 2D bbox grid; two projected segments can cross only if their bboxes overlap.
 
 struct Grid2D {
     double cell;
@@ -324,9 +302,7 @@ struct Grid2D {
             overflow.push_back(idx);
             return;
         }
-        // Check the span and the absolute index in double before casting: a
-        // finite segment can still map far outside the int64 range (e.g.
-        // coordinate 1e11 with cell 4e-10), and casting is undefined.
+        // Check the span and absolute index in double before casting.
         double sx = (maxx - minx) / cell, sy = (maxy - miny) / cell;
         double fx0 = floor(minx / cell), fx1 = floor(maxx / cell);
         double fy0 = floor(miny / cell), fy1 = floor(maxy / cell);
@@ -392,9 +368,7 @@ struct GridGeometry {
     double lgrid;
 };
 
-// Twice the median edge is the overflow threshold; returns false for a
-// degenerate polygon.  Segments longer than longLen are scanned
-// unconditionally, so the distance bound only has to hold for gridded ones.
+// Median*2 is the overflow threshold; false for a degenerate polygon.
 static bool gridGeometry(const vector<double>& lens, GridGeometry& g) {
     if (lens.empty()) return false;
     vector<double> sorted(lens);
@@ -413,9 +387,7 @@ static bool gridGeometry(const vector<double>& lens, GridGeometry& g) {
     return true;
 }
 
-// Conservative per-triangle radius (DESIGN.md Lemma A): the triangle is within
-// max(incident edges) of its apex, and a gridded segment is at most maxGridLen
-// long, so every start point that could intersect is within their sum.
+// Conservative radius: triangle radius + longest gridded segment.
 static inline double queryRadius(const point& c, const point& prev, const point& next,
                                  double maxGridLen) {
     double inc = max(dist(c, prev), dist(c, next));
@@ -535,10 +507,7 @@ long int _getLinkingNumberCpp(int M, double *olddata, int N) {
     for(i=0;i<N;i++) delete[] data[i];
     delete[] data;
 
-    // L is the signed crossing sum of the two curves in the z-projection. Each
-    // crossing is counted once, with sign (over x under).z, which is the standard
-    // crossing sign: L = 2 * lk in the Gauss convention
-    // lk = 1/(4 pi) oint oint (x - y).(dx x dy)/|x - y|^3.
+    // Signed crossing sum in z-projection; L = 2 * lk.
     return L/2;
 }
 
@@ -847,11 +816,7 @@ int _simplifyCpp (double *datax, double *datay, double *dataz, int N, int forceG
             GridGeometry gg;
             if (gridGeometry(lens, gg))
                 {
-                // The distance skip is already near-linear on smooth, sparse
-                // rings (e.g. a tight torus knot); the grid pays off when a
-                // vertex has many local neighbours (melt/lattice density).
-                // Sample 4 vertices: fewer than ~8 candidates means the
-                // linear skip is the better path.
+                // Grid pays off on dense rings; sparse rings keep the skip.
                 int samples = min(4, N);
                 long long totalCand = 0;
                 for (int si = 0; si < samples; si++)
@@ -900,8 +865,7 @@ int _simplifyCpp (double *datax, double *datay, double *dataz, int N, int forceG
                                 }
                             }
                         }
-                    // Overflow segments are longer than the grid's length bound:
-                    // test them unconditionally (the bound does not apply).
+                    // Overflow segments exceed the bound: test unconditionally.
                     if (!breakflag)
                         for (size_t oi = 0; oi < grid.overflow.size(); oi++)
                             {

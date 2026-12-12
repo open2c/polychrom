@@ -20,12 +20,7 @@ cdef extern from "__polymer_math.h":
 
 
 def _as_nx3(data, name):
-    """Return a C-contiguous float64 copy shaped (N, 3).
-
-    The documented convention is N x 3.  A 3x3 array is ambiguous (3 points or
-    3 coordinates); N x 3 wins, matching the docstrings.  A (3, N) array with
-    N != 3 is transposed so the old 3 x N callers keep working.
-    """
+    """Nx3 copy; 3x3 means Nx3, unambiguous 3xN is transposed."""
     arr = np.asarray(data, dtype=np.double)
     if arr.ndim != 2:
         raise ValueError(f"{name} must be a 2-D array, got shape {arr.shape}")
@@ -37,9 +32,7 @@ def _as_nx3(data, name):
 
 
 def _grid_selftest(points, cell, radius, moves=0, seed=0, long_len=0.0):
-    """Test-only: build the segment-start grid over `points`, apply `moves`
-    midpoint moves, and compare every query (grid + overflow, like production)
-    against brute force. Returns the number of candidates the grid missed."""
+    """Test-only: missed candidates after `moves` midpoint moves (0 is correct)."""
     data = _as_nx3(points, "points")
     cdef double[:] xs = np.array(data[:, 0], dtype=np.double, order="C")
     cdef double[:] ys = np.array(data[:, 1], dtype=np.double, order="C")
@@ -69,8 +62,7 @@ def getLinkingNumber(data1, data2, randomOffset=True):
 
 
 def mutualSimplify(data1, data2, force_grid=0):
-    """a weave.inline wrapper for polymer simplification code
-    Calculates a simplified topologically equivalent polymer ring"""
+    """Simplified rings; force_grid is test-only."""
 
     data1 = _as_nx3(data1, "data1").T
     data2 = _as_nx3(data2, "data2").T
@@ -100,8 +92,7 @@ def mutualSimplify(data1, data2, force_grid=0):
 
 
 def simplifyPolymer(data, force_grid=0):
-    """a weave.inline wrapper for polymer simplification code
-    Calculates a simplified topologically equivalent polymer ring"""
+    """Simplified ring; force_grid is test-only."""
 
     data = _as_nx3(data, "data").T
     cdef double[:] datax = np.array(data[0], float, order="C")
