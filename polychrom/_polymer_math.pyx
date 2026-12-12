@@ -64,7 +64,7 @@ def mutualSimplify(data1, data2):
     cdef int N1 = len(datax1)
     cdef int N2 = len(datax2)
 
-    cdef long[:] ret = np.array([1, 1])
+    cdef long[:] ret = np.array([1, 1], dtype="l")
 
     _mutualSimplifyCpp(
         &datax1[0], &datay1[0], &dataz1[0], N1,

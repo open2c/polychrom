@@ -12,23 +12,23 @@ using namespace std;
 struct point{
     double x,y,z;
     point operator + (const point &p) const {
-        return (point) {x+p.x, y+p.y, z+p.z};
+        return point{x+p.x, y+p.y, z+p.z};
     }
     point operator - (const point &p) const {
-        return (point) {x-p.x, y-p.y, z-p.z};
+        return point{x-p.x, y-p.y, z-p.z};
     }
 /* cross product */
     point operator * (const point &p) const {
-        return (point) {y*p.z - z*p.y,
+        return point{y*p.z - z*p.y,
                         z*p.x - x*p.z,
                         x*p.y - y*p.x};
     }
     point operator * (const double &d) const {
-        return (point) {d*x, d*y, d*z};
+        return point{d*x, d*y, d*z};
     }
 
     point operator / (const double &d) const {
-        return (point) {x/d, y/d, z/d};
+        return point{x/d, y/d, z/d};
     }
 };
 
