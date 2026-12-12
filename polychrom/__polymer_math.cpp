@@ -166,10 +166,17 @@ static inline long long cellIndex(double x, double cell) {
     return (long long)q;
 }
 
-static inline unsigned long long cellKey(long long ix, long long iy, long long iz) {
+static inline unsigned long long hashCell(long long ix, long long iy) {
     return (unsigned long long)ix * 73856093ULL
-         ^ (unsigned long long)iy * 19349663ULL
-         ^ (unsigned long long)iz * 83492791ULL;
+         ^ (unsigned long long)iy * 19349663ULL;
+}
+
+static inline unsigned long long hashCell(long long ix, long long iy, long long iz) {
+    return hashCell(ix, iy) ^ (unsigned long long)iz * 83492791ULL;
+}
+
+static inline unsigned long long cellKey(long long ix, long long iy, long long iz) {
+    return hashCell(ix, iy, iz);
 }
 
 struct Grid3D {
@@ -302,7 +309,7 @@ struct Grid2D {
     vector<int> overflow;
 
     static unsigned long long cell2Key(long long ix, long long iy) {
-        return (unsigned long long)ix * 73856093ULL ^ (unsigned long long)iy * 19349663ULL;
+        return hashCell(ix, iy);
     }
 
     void insertSeg(const point& a, const point& b, int idx) {
