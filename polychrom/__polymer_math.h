@@ -10,4 +10,7 @@ void _mutualSimplifyCpp (
     
 int _simplifyCpp (double *datax, double *datay, double *dataz, int N);
 
+int _gridSelftestCpp (double *datax, double *datay, double *dataz, int N,
+                      double cell, double radius, int moves, int seed);
+
 #endif

@@ -13,6 +13,8 @@ cdef extern from "__polymer_math.h":
         long *ret
     )
     int _simplifyCpp (double *datax, double *datay, double *dataz, int N) 
+    int _gridSelftestCpp (double *datax, double *datay, double *dataz, int N,
+                          double cell, double radius, int moves, int seed)
 
 
 
@@ -32,6 +34,21 @@ def _as_nx3(data, name):
     if arr.shape[0] == 3:
         return np.array(arr.T, dtype=np.double, order="C", copy=True)
     raise ValueError(f"{name} must be an (N, 3) array, got shape {arr.shape}")
+
+
+def _grid_selftest(points, cell, radius, moves=0, seed=0):
+    """Test-only: build the segment-start grid over `points`, apply `moves`
+    midpoint moves, and compare every query against brute force. Returns the
+    number of candidates the grid missed (0 is correct)."""
+    data = _as_nx3(points, "points")
+    cdef double[:] xs = np.array(data[:, 0], dtype=np.double, order="C")
+    cdef double[:] ys = np.array(data[:, 1], dtype=np.double, order="C")
+    cdef double[:] zs = np.array(data[:, 2], dtype=np.double, order="C")
+    if len(xs) == 0:
+        return 0
+    return _gridSelftestCpp(
+        &xs[0], &ys[0], &zs[0], len(xs), float(cell), float(radius), int(moves), int(seed)
+    )
 
 
 def getLinkingNumber(data1, data2, randomOffset=True):

@@ -6,6 +6,8 @@
 #include <cmath>
 #include <vector>
 #include <ctime>
+#include <unordered_map>
+#include <algorithm>
 
 using namespace std;
 
@@ -143,6 +145,135 @@ int intersect(point t1,point t2,point t3,point r1,point r2) {
 }
 
 
+
+// ---- uniform grid over segment start points --------------------------------
+//
+// Conservative candidate lookup for triangle-vs-segment tests. A segment that
+// intersects the deletion triangle has its start within
+//   R = max(|p[j]-p[j-1]|, |p[j]-p[j+1]|) + (longest gridded segment)
+// of the triangle apex (DESIGN.md, lemmas A/B). Segments longer than longLen
+// go to an overflow list that is scanned on every query, so one long edge
+// cannot inflate the cell size for the whole polygon.
+
+static inline long long cellIndex(double x, double cell) {
+    return (long long)floor(x / cell);
+}
+
+static inline unsigned long long cellKey(long long ix, long long iy, long long iz) {
+    return (unsigned long long)ix * 73856093ULL
+         ^ (unsigned long long)iy * 19349663ULL
+         ^ (unsigned long long)iz * 83492791ULL;
+}
+
+struct Grid3D {
+    double cell;
+    double longLen;
+    double maxGridLen;
+    unordered_map<unsigned long long, vector<int> > buckets;
+    vector<unsigned long long> keyOf;
+    vector<char> isOverflow;
+    vector<int> overflow;
+
+    void build(int n, const vector<point>& pts, double cell_, double longLen_) {
+        cell = cell_;
+        longLen = longLen_;
+        maxGridLen = 0;
+        buckets.clear();
+        overflow.clear();
+        keyOf.assign(n, 0);
+        isOverflow.assign(n, 0);
+        for (int i = 0; i < n; i++) {
+            double len = dist(pts[i], pts[(i + 1) % n]);
+            if (len > longLen) {
+                isOverflow[i] = 1;
+                overflow.push_back(i);
+            } else {
+                if (len > maxGridLen) maxGridLen = len;
+                unsigned long long k = cellKey(cellIndex(pts[i].x, cell),
+                                               cellIndex(pts[i].y, cell),
+                                               cellIndex(pts[i].z, cell));
+                keyOf[i] = k;
+                buckets[k].push_back(i);
+            }
+        }
+    }
+
+    void noteLength(double len) {
+        if (len > maxGridLen) maxGridLen = len;
+    }
+
+    void move(int idx, const point& p, double len) {
+        if (isOverflow[idx]) return;  // already scanned on every query
+        unsigned long long oldKey = keyOf[idx];
+        vector<int>& oldBucket = buckets[oldKey];
+        oldBucket.erase(std::remove(oldBucket.begin(), oldBucket.end(), idx), oldBucket.end());
+        if (oldBucket.empty()) buckets.erase(oldKey);
+        if (len > longLen) {  // a mutation can lengthen a segment up to longLen bound
+            isOverflow[idx] = 1;
+            overflow.push_back(idx);
+            return;
+        }
+        if (len > maxGridLen) maxGridLen = len;
+        unsigned long long k = cellKey(cellIndex(p.x, cell),
+                                       cellIndex(p.y, cell),
+                                       cellIndex(p.z, cell));
+        keyOf[idx] = k;
+        buckets[k].push_back(idx);
+    }
+
+    void query(const point& c, double radius, vector<int>& out) const {
+        if (cell <= 0) return;
+        long long q = (long long)ceil(radius / cell);
+        long long cx = cellIndex(c.x, cell);
+        long long cy = cellIndex(c.y, cell);
+        long long cz = cellIndex(c.z, cell);
+        for (long long dx = -q; dx <= q; dx++) {
+            for (long long dy = -q; dy <= q; dy++) {
+                for (long long dz = -q; dz <= q; dz++) {
+                    unordered_map<unsigned long long, vector<int> >::const_iterator it =
+                        buckets.find(cellKey(cx + dx, cy + dy, cz + dz));
+                    if (it != buckets.end()) {
+                        out.insert(out.end(), it->second.begin(), it->second.end());
+                    }
+                }
+            }
+        }
+    }
+};
+
+int _gridSelftestCpp(double *datax, double *datay, double *dataz, int N,
+                     double cell, double radius, int moves, int seed) {
+    if (N <= 0 || cell <= 0 || radius < 0) return 0;
+    vector<point> p(N);
+    for (int i = 0; i < N; i++) {
+        p[i].x = datax[i];
+        p[i].y = datay[i];
+        p[i].z = dataz[i];
+    }
+    Grid3D g;
+    g.build(N, p, cell, 1e300);
+    unsigned int st = (unsigned int)seed + 1u;
+    for (int t = 0; t < moves && N >= 3; t++) {
+        st = st * 1664525u + 1013904223u;
+        int m = 1 + (int)(st % (unsigned int)(N - 2));
+        p[m] = (p[m - 1] + p[m + 1]) * 0.5;
+        g.move(m, p[m], 0.0);
+    }
+    int missing = 0;
+    vector<int> out;
+    for (int j = 0; j < N; j++) {
+        out.clear();
+        g.query(p[j], radius, out);
+        std::sort(out.begin(), out.end());
+        out.erase(std::unique(out.begin(), out.end()), out.end());
+        for (int k = 0; k < N; k++) {
+            if (dist(p[j], p[k]) <= radius && !std::binary_search(out.begin(), out.end(), k)) {
+                missing++;
+            }
+        }
+    }
+    return missing;
+}
 
 long int _getLinkingNumberCpp(int M, double *olddata, int N) {
     double **data = new double*[N];
@@ -354,6 +485,7 @@ int _simplifyCpp (double *datax, double *datay, double *dataz, int N)
 
     todelete = vector <int> (N);
     for (i=0;i<N;i++) todelete[i] == -2;
+    bool gridRejected = false;  // a sparse ring stays sparse as it simplifies
     for (int xxx = 0; xxx < 1000; xxx++)
         {
         if (N <= 3) break;  // a triangle is the minimal closed polygon
@@ -362,13 +494,90 @@ int _simplifyCpp (double *datax, double *datay, double *dataz, int N)
         {
         if (dist(position[i],position[(i+1)%N]) > maxdist) {maxdist = dist(position[i],position[(i+1)%N]);}
         }
+        // --- conservative candidate grid: O(N) expected per sweep ---
+        bool useGrid = false;
+        Grid3D grid;
+        vector<int> cand;
+        if (!gridRejected && N >= 256 && maxdist > 0)
+            {
+            vector<double> lens(N);
+            for (i = 0; i < N; i++) lens[i] = dist(position[i], position[(i+1)%N]);
+            vector<double> sorted(lens);
+            std::nth_element(sorted.begin(), sorted.begin() + N/2, sorted.end());
+            double median = sorted[N/2];
+            double longLen = 2.0 * median;  // longer starts go to the overflow list
+            if (longLen > 0)
+                {
+                double lgrid = 0;
+                for (i = 0; i < N; i++) if (lens[i] <= longLen && lens[i] > lgrid) lgrid = lens[i];
+                if (lgrid > 0)
+                    {
+                    // The distance skip is already near-linear on smooth, sparse
+                    // rings (e.g. a tight torus knot); the grid pays off when a
+                    // vertex has many local neighbours (melt/lattice density).
+                    // Sample 16 vertices: fewer than ~12 candidates means the
+                    // linear skip is the better path.
+                    int samples = min(4, N);
+                    long long totalCand = 0;
+                    for (int si = 0; si < samples; si++)
+                        {
+                        int sj = 1 + (int)((long long)si * (N - 2) / samples);
+                        double inc = max(dist(position[sj],position[sj-1]), dist(position[sj],position[sj+1]));
+                        double R = inc + lgrid;
+                        int cnt = 0;
+                        for (int kk = 0; kk < N; kk++) if (dist(position[sj],position[kk]) <= R) cnt++;
+                        totalCand += cnt;
+                        }
+                    if (totalCand >= 8LL * samples)
+                        {
+                        grid.build(N, position, 2.0 * lgrid, longLen);
+                        if ((int)grid.overflow.size() <= 64) useGrid = true;
+                        }
+                    }
+                }
+            if (!useGrid) gridRejected = true;
+            }
         turn++;
         M=0;
         for (i=0;i<N;i++) todelete[i] = -2;
         for (int j=1;j<N-1;j++)  //going over all elements trying to delete
             {
             breakflag = false; //by default we delete thing
+            bool scanned = false;
 
+            if (useGrid)
+                {
+                double inc = max(dist(position[j],position[j-1]), dist(position[j],position[j+1]));
+                double Rtol = (inc + grid.maxGridLen) * (1 + 1e-12) + 1e-15;
+                long long q = (grid.cell > 0) ? (long long)ceil(Rtol / grid.cell) : 99;
+                if (q <= 2)
+                    {
+                    cand.clear();
+                    grid.query(position[j], Rtol, cand);
+                    for (size_t oi = 0; oi < grid.overflow.size(); oi++) cand.push_back(grid.overflow[oi]);
+                    std::sort(cand.begin(), cand.end());
+                    cand.erase(std::unique(cand.begin(), cand.end()), cand.end());
+                    for (size_t ci = 0; ci < cand.size(); ci++)
+                        {
+                        k = cand[ci];
+                        if (k < j-2 || k > j+1)
+                            {
+                            if (dist(position[j],position[k]) <= Rtol)
+                                {
+                                if (k < N-1) k1 = k+1;
+                                else k1 = 0;
+                                sum = intersect(
+                                    position[j-1],position[j],position[j+1],
+                                    position[k],position[k1]);
+                                if (sum!=0) { breakflag = true; break; }
+                                }
+                            }
+                        }
+                    scanned = true;
+                    }
+                }
+
+            if (!scanned)
             for (k=0;k<N;k++)  //going over all triangles to check
                 {
                 long double dd = dist(position[j],position[k]);
@@ -399,6 +608,11 @@ int _simplifyCpp (double *datax, double *datay, double *dataz, int N)
             {
             todelete[M++] = j;
             position[j] = (position[j-1] + position[j+1])* 0.5;
+            if (useGrid)
+                {
+                grid.noteLength(dist(position[j-1], position[j]));
+                grid.move(j, position[j], dist(position[j], position[j+1]));
+                }
             //printf("%d will be deleted at %d\n",j,k);
             j++;
             //break;

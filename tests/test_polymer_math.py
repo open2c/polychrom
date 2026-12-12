@@ -458,3 +458,26 @@ class TestSimplificationCorrectness:
         b = np.array(grow_cubic(500, 11), dtype=float) + np.array([100.0, 0, 0])
         ra, rb = mutualSimplify(a, b)
         assert len(ra) >= 3 and len(rb) >= 3
+
+
+class TestGrid:
+    """The candidate grid is a conservative superset of the distance filter."""
+
+    def test_grid_candidates_complete_after_moves(self):
+        from polychrom import _polymer_math as pm
+
+        rng = np.random.default_rng(0)
+        for _ in range(10):
+            pts = rng.normal(size=(300, 3)) * 5
+            assert pm._grid_selftest(pts, cell=1.0, radius=2.0, moves=50, seed=1) == 0
+
+    def test_grid_degenerate(self):
+        from polychrom import _polymer_math as pm
+
+        assert pm._grid_selftest(np.zeros((17, 3)), cell=1.0, radius=1.0) == 0
+        assert pm._grid_selftest(np.zeros((17, 3)), cell=1e-9, radius=0.0) == 0
+        assert pm._grid_selftest(np.array([[0.0, 0, 0]]), cell=1.0, radius=1.0) == 0
+        big = np.random.default_rng(1).normal(size=(50, 3)) * 1e9
+        assert pm._grid_selftest(big, cell=1e8, radius=2e8) == 0
+        tiny = np.random.default_rng(2).normal(size=(50, 3)) * 1e-9
+        assert pm._grid_selftest(tiny, cell=1e-9, radius=2e-9) == 0
