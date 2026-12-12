@@ -20,6 +20,9 @@ unchanged. The test recomputes the invariants on the raw ring and on the
 simplified ring; it does not assert a particular simplified length (the C++
 adds tiny random perturbations internally).
 
+The public-API version of these regressions lives in
+`tests/test_topology_regressions.py`; the assertions here match it.
+
 The 2-point `mutualSimplify` regression does not need a binary fixture: it is
 generated deterministically in `TestSimplificationCorrectness` from
 `grow_cubic(500, 11)` with seeds 0 and 1 (second ring shifted by 100), which
