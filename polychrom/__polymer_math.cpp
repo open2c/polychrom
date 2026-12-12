@@ -370,6 +370,54 @@ struct Grid2D {
     }
 };
 
+// ---- shared grid geometry (both simplifiers) -------------------------------
+
+static void ringLengths(const vector<point>& p, int n, vector<double>& out, size_t offset) {
+    for (int i = 0; i < n; i++) out[offset + i] = dist(p[i], p[(i + 1) % n]);
+}
+
+struct GridGeometry {
+    double cell;
+    double longLen;
+    double lgrid;
+};
+
+// Twice the median edge is the overflow threshold; returns false for a
+// degenerate polygon.  Segments longer than longLen are scanned
+// unconditionally, so the distance bound only has to hold for gridded ones.
+static bool gridGeometry(const vector<double>& lens, GridGeometry& g) {
+    if (lens.empty()) return false;
+    vector<double> sorted(lens);
+    size_t mid = sorted.size() / 2;
+    std::nth_element(sorted.begin(), sorted.begin() + mid, sorted.end());
+    double longLen = 2.0 * sorted[mid];
+    if (!(longLen > 0)) return false;
+    double lgrid = 0;
+    for (size_t i = 0; i < lens.size(); i++) {
+        if (lens[i] <= longLen && lens[i] > lgrid) lgrid = lens[i];
+    }
+    if (!(lgrid > 0)) return false;
+    g.longLen = longLen;
+    g.lgrid = lgrid;
+    g.cell = 2.0 * lgrid;
+    return true;
+}
+
+// Conservative per-triangle radius (DESIGN.md Lemma A): the triangle is within
+// max(incident edges) of its apex, and a gridded segment is at most maxGridLen
+// long, so every start point that could intersect is within their sum.
+static inline double queryRadius(const point& c, const point& prev, const point& next,
+                                 double maxGridLen) {
+    double inc = max(dist(c, prev), dist(c, next));
+    return (inc + maxGridLen) * (1 + 1e-12) + 1e-15;
+}
+
+static int countWithin(const vector<point>& p, int n, const point& c, double radius) {
+    int cnt = 0;
+    for (int i = 0; i < n; i++) if (dist(c, p[i]) <= radius) cnt++;
+    return cnt;
+}
+
 long int _getLinkingNumberCpp(int M, double *olddata, int N) {
     double **data = new double*[N];
     long int i,j;
@@ -546,36 +594,25 @@ void _mutualSimplifyCpp (
         {
         int total = N1 + N2;
         vector<double> lens(total);
-        for (i=0;i<N1;i++) lens[i] = dist(position1[i], position1[(i+1)%N1]);
-        for (i=0;i<N2;i++) lens[N1+i] = dist(position2[i], position2[(i+1)%N2]);
-        vector<double> sorted(lens);
-        std::nth_element(sorted.begin(), sorted.begin() + total/2, sorted.end());
-        double median = sorted[total/2];
-        double longLen = 2.0 * median;
-        if (longLen > 0)
+        ringLengths(position1, N1, lens, 0);
+        ringLengths(position2, N2, lens, N1);
+        GridGeometry gg;
+        if (gridGeometry(lens, gg))
             {
-            double lgrid = 0;
-            for (i = 0; i < total; i++) if (lens[i] <= longLen && lens[i] > lgrid) lgrid = lens[i];
-            if (lgrid > 0)
+            int samples = min(4, N1);
+            long long totalCand = 0;
+            for (int si = 0; si < samples; si++)
                 {
-                int samples = min(4, N1);
-                long long totalCand = 0;
-                for (int si = 0; si < samples; si++)
-                    {
-                    int sj = 1 + (int)((long long)si * (N1 - 2) / samples);
-                    double inc = max(dist(position1[sj],position1[sj-1]), dist(position1[sj],position1[sj+1]));
-                    double R = inc + lgrid;
-                    int cnt = 0;
-                    for (int kk = 0; kk < N1; kk++) if (dist(position1[sj],position1[kk]) <= R) cnt++;
-                    for (int kk = 0; kk < N2; kk++) if (dist(position1[sj],position2[kk]) <= R) cnt++;
-                    totalCand += cnt;
-                    }
-                if (forceGrid != 0 || totalCand >= 8LL * samples)
-                    {
-                    grid1.build(N1, position1, 2.0 * lgrid, longLen);
-                    grid2.build(N2, position2, 2.0 * lgrid, longLen);
-                    if ((int)(grid1.overflow.size() + grid2.overflow.size()) <= 64) useGrid = true;
-                    }
+                int sj = 1 + (int)((long long)si * (N1 - 2) / samples);
+                double R = queryRadius(position1[sj], position1[sj-1], position1[sj+1], gg.lgrid);
+                totalCand += countWithin(position1, N1, position1[sj], R);
+                totalCand += countWithin(position2, N2, position1[sj], R);
+                }
+            if (forceGrid != 0 || totalCand >= 8LL * samples)
+                {
+                grid1.build(N1, position1, gg.cell, gg.longLen);
+                grid2.build(N2, position2, gg.cell, gg.longLen);
+                if ((int)(grid1.overflow.size() + grid2.overflow.size()) <= 64) useGrid = true;
                 }
             }
         }
@@ -595,8 +632,8 @@ void _mutualSimplifyCpp (
 
             if (useGrid)
                 {
-                double inc = max(dist(position1[j],position1[j-1]), dist(position1[j],position1[j+1]));
-                double Rtol = (inc + max(grid1.maxGridLen, grid2.maxGridLen)) * (1 + 1e-12) + 1e-15;
+                double Rtol = queryRadius(position1[j], position1[j-1], position1[j+1],
+                                          max(grid1.maxGridLen, grid2.maxGridLen));
                 long long q = (grid1.cell > 0) ? (long long)ceil(Rtol / grid1.cell) : 99;
                 if (q <= 2)
                     {
@@ -799,38 +836,27 @@ int _simplifyCpp (double *datax, double *datay, double *dataz, int N, int forceG
         if (((forceGrid != 0) || (!gridRejected && N >= 2048)) && maxdist > 0)
             {
             vector<double> lens(N);
-            for (i = 0; i < N; i++) lens[i] = dist(position[i], position[(i+1)%N]);
-            vector<double> sorted(lens);
-            std::nth_element(sorted.begin(), sorted.begin() + N/2, sorted.end());
-            double median = sorted[N/2];
-            double longLen = 2.0 * median;  // longer starts go to the overflow list
-            if (longLen > 0)
+            ringLengths(position, N, lens, 0);
+            GridGeometry gg;
+            if (gridGeometry(lens, gg))
                 {
-                double lgrid = 0;
-                for (i = 0; i < N; i++) if (lens[i] <= longLen && lens[i] > lgrid) lgrid = lens[i];
-                if (lgrid > 0)
+                // The distance skip is already near-linear on smooth, sparse
+                // rings (e.g. a tight torus knot); the grid pays off when a
+                // vertex has many local neighbours (melt/lattice density).
+                // Sample 4 vertices: fewer than ~8 candidates means the
+                // linear skip is the better path.
+                int samples = min(4, N);
+                long long totalCand = 0;
+                for (int si = 0; si < samples; si++)
                     {
-                    // The distance skip is already near-linear on smooth, sparse
-                    // rings (e.g. a tight torus knot); the grid pays off when a
-                    // vertex has many local neighbours (melt/lattice density).
-                    // Sample 4 vertices: fewer than ~8 candidates means the
-                    // linear skip is the better path.
-                    int samples = min(4, N);
-                    long long totalCand = 0;
-                    for (int si = 0; si < samples; si++)
-                        {
-                        int sj = 1 + (int)((long long)si * (N - 2) / samples);
-                        double inc = max(dist(position[sj],position[sj-1]), dist(position[sj],position[sj+1]));
-                        double R = inc + lgrid;
-                        int cnt = 0;
-                        for (int kk = 0; kk < N; kk++) if (dist(position[sj],position[kk]) <= R) cnt++;
-                        totalCand += cnt;
-                        }
-                    if (forceGrid != 0 || totalCand >= 8LL * samples)
-                        {
-                        grid.build(N, position, 2.0 * lgrid, longLen);
-                        if ((int)grid.overflow.size() <= 64) useGrid = true;
-                        }
+                    int sj = 1 + (int)((long long)si * (N - 2) / samples);
+                    totalCand += countWithin(position, N, position[sj],
+                                             queryRadius(position[sj], position[sj-1], position[sj+1], gg.lgrid));
+                    }
+                if (forceGrid != 0 || totalCand >= 8LL * samples)
+                    {
+                    grid.build(N, position, gg.cell, gg.longLen);
+                    if ((int)grid.overflow.size() <= 64) useGrid = true;
                     }
                 }
             if (!useGrid) gridRejected = true;
@@ -845,8 +871,7 @@ int _simplifyCpp (double *datax, double *datay, double *dataz, int N, int forceG
 
             if (useGrid)
                 {
-                double inc = max(dist(position[j],position[j-1]), dist(position[j],position[j+1]));
-                double Rtol = (inc + grid.maxGridLen) * (1 + 1e-12) + 1e-15;
+                double Rtol = queryRadius(position[j], position[j-1], position[j+1], grid.maxGridLen);
                 long long q = (grid.cell > 0) ? (long long)ceil(Rtol / grid.cell) : 99;
                 if (q <= 2)
                     {

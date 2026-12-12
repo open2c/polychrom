@@ -1,5 +1,22 @@
 """
 Tests for C++ polymer topology functions in _polymer_math module.
+
+Maintainer map:
+
+* `TestSimplificationCorrectness` pins the two shipped defects: the closing
+  edge must stay in the simplification bound (`data/closure_bug_ring.npy`,
+  whose invariants change on the old code), and mutual simplification must
+  never return a 2-point non-polygon.
+* `TestNx3Convention` pins the documented Nx3 input convention, including the
+  ambiguous 3x3 case and the caller-mutation behaviour of randomOffset.
+* `TestLinkingGrid`, `TestGrid`, `TestForcedGridTopology` pin the conservative
+  candidate grids: exactness against brute force, overflow/mutation handling,
+  range guards, and topology preservation when the grid is forced on sparse
+  rings (the normal density gate would skip it).
+* `TestLinkingNumber`, `TestMutualSimplify`, `TestSimplifyPolymer`,
+  `TestAlexanderInvariants`, `TestIntegration` are the pre-existing tests.
+
+The whole file runs in about two seconds: ``pytest tests/test_polymer_math.py -q``.
 """
 
 import os
@@ -396,6 +413,7 @@ class TestNx3Convention:
     )
 
     def test_three_point_ring_is_nx3(self):
+        """A 3-point Nx3 triangle must round-trip, not come back transposed."""
         from polychrom.polymer_analyses import simplifyPolymer
 
         out = simplifyPolymer(self.TRI)
@@ -403,12 +421,14 @@ class TestNx3Convention:
         assert np.allclose(out, self.TRI, atol=1e-9)
 
     def test_linking_number_three_point_ring(self):
+        """3x3 witness: true LK is -1; the old transpose returned 0."""
         from polychrom.polymer_analyses import getLinkingNumber
 
         assert _lk_bruteforce(self.TRI, self.SQ) == -1
         assert getLinkingNumber(self.TRI, self.SQ, simplify=False, randomOffset=False) == -1
 
     def test_mutual_simplify_three_point_ring(self):
+        """3-point mutual input must not be transposed or dropped."""
         from polychrom.polymer_analyses import mutualSimplify
 
         far_square = np.array([[2.0, 0, 0], [3.0, 0, 0], [3.0, 1, 0], [2.0, 1, 0]])
@@ -421,6 +441,7 @@ class TestNx3Convention:
         assert dists_b.min(axis=1).max() < 1e-9
 
     def test_get_linking_number_does_not_mutate_input(self):
+        """randomOffset must not perturb the caller's arrays."""
         from polychrom.polymer_analyses import getLinkingNumber
 
         a, b = self.TRI.copy(), self.SQ.copy()
@@ -434,6 +455,7 @@ class TestSimplificationCorrectness:
     can return a 2-point non-polygon."""
 
     def test_simplify_long_closure_matches_exact_reference(self):
+        """Saved witness: the old bound skipped the 6-long closing edge and changed the invariants."""
         from polychrom.polymer_analyses import alexander_invariants, simplifyPolymer
 
         path = os.path.join(os.path.dirname(__file__), "data", "closure_bug_ring.npy")
@@ -444,6 +466,7 @@ class TestSimplificationCorrectness:
         assert before == after
 
     def test_mutual_simplify_never_below_triangle(self):
+        """Two unlinked lattice rings used to compact to (2,2); a ring needs 3 points."""
         from polychrom.polymer_analyses import mutualSimplify
         from polychrom.starting_conformations import grow_cubic
 
@@ -460,6 +483,7 @@ class TestLinkingGrid:
     degenerate projected pairs (ignored by both)."""
 
     def test_linking_matches_bruteforce(self):
+        """Grid and full-scan paths must equal the brute-force crossing sum."""
         from polychrom.polymer_analyses import getLinkingNumber
 
         rng = np.random.default_rng(0)
@@ -476,6 +500,7 @@ class TestLinkingGrid:
             assert getLinkingNumber(a, b, simplify=False, randomOffset=False) == _lk_bruteforce(a, b)
 
     def test_linking_grid_degenerate_and_long_bbox(self):
+        """cell=0 and oversized bboxes fall back without changing the sum."""
         from polychrom.polymer_analyses import getLinkingNumber
 
         rng = np.random.default_rng(1)
@@ -488,6 +513,7 @@ class TestLinkingGrid:
         assert getLinkingNumber(a, b, simplify=False, randomOffset=False) == _lk_bruteforce(a, b)
 
     def test_linking_degenerate_projection_matches_full_scan(self):
+        """Parallel/collinear projected pairs follow the same NaN-ignoring rule as the full scan."""
         from polychrom.polymer_analyses import getLinkingNumber
         from polychrom.starting_conformations import grow_cubic
 
@@ -501,6 +527,7 @@ class TestLinkingGrid:
         assert getLinkingNumber(a, b, simplify=False, randomOffset=False) == _lk_bruteforce(a, b)
 
     def test_linking_grid_extreme_offset_does_not_hang(self):
+        """Finite extreme offsets must not overflow the int64 cell index (used to hang)."""
         from polychrom.polymer_analyses import getLinkingNumber
 
         rng = np.random.default_rng(0)
@@ -511,6 +538,7 @@ class TestLinkingGrid:
         assert isinstance(getLinkingNumber(a, b, simplify=False, randomOffset=False), int)
 
     def test_three_by_n_input_is_transposed(self):
+        """Unambiguous 3xN input is still accepted."""
         from polychrom.polymer_analyses import getLinkingNumber
 
         rng = np.random.default_rng(0)
@@ -526,6 +554,7 @@ class TestGrid:
     segments are always scanned (like production)."""
 
     def test_grid_candidates_complete_after_moves(self):
+        """Every point within the query radius is returned after midpoint moves."""
         from polychrom import _polymer_math as pm
 
         rng = np.random.default_rng(0)
@@ -534,6 +563,7 @@ class TestGrid:
             assert pm._grid_selftest(pts, cell=1.0, radius=2.0, moves=50, seed=1) == 0
 
     def test_grid_overflow_and_moves(self):
+        """Overflow segments are scanned, including ones created by a move."""
         from polychrom import _polymer_math as pm
 
         rng = np.random.default_rng(2)
@@ -544,6 +574,7 @@ class TestGrid:
             assert pm._grid_selftest(pts, cell=1.0, radius=2.0, moves=50, seed=1, long_len=long_len) == 0
 
     def test_grid_degenerate(self):
+        """Zero-size, 1-point, 1e9/1e-9 and 1e18/1e-18 inputs stay complete."""
         from polychrom import _polymer_math as pm
 
         assert pm._grid_selftest(np.zeros((17, 3)), cell=1.0, radius=1.0) == 0
@@ -564,6 +595,7 @@ class TestForcedGridTopology:
     distance skip, and check that topology is still preserved."""
 
     def test_forced_grid_simplify_preserves_trefoil(self):
+        """Force the grid on a trefoil; the knot type must survive shrinking N across sweeps."""
         from polychrom import _polymer_math as pm
         from polychrom.polymer_analyses import alexander_invariants
 
@@ -574,6 +606,7 @@ class TestForcedGridTopology:
         assert alexander_invariants(simplified, simplify=False, rng=np.random.default_rng(2)) == (3, 7)
 
     def test_forced_grid_mutual_preserves_hopf(self):
+        """Force the grid on a Hopf link; the linking number must survive."""
         from polychrom import _polymer_math as pm
         from polychrom.polymer_analyses import getLinkingNumber
 
