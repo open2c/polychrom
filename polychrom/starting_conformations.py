@@ -1,5 +1,4 @@
-import itertools
-import operator
+import random as pyrandom
 import warnings
 from math import cos, sin, sqrt
 from typing import Callable, Tuple
@@ -212,64 +211,7 @@ def create_constrained_random_walk(
     return out
 
 
-def _legacy_random_sampler():
-    """
-    Return functions ``randint(n)`` and ``random()`` that give the same numbers as
-    ``np.random.randint(0, n)`` and ``np.random.random()``, and a function ``sync()`` that
-    advances numpy's global random state to where these ``np.random`` calls would have left it.
-
-    Every ``np.random`` call costs a few microseconds, which dominates loops that draw one
-    number at a time. These functions take the 32-bit words of the global MT19937 generator
-    in bulk and turn them into numbers the way numpy's legacy ``RandomState`` does; NEP 19
-    keeps that stream fixed. If the global generator is not MT19937 (see
-    ``np.random.set_bit_generator``), they fall back to the ``np.random`` functions.
-    """
-    state = np.random.get_state(legacy=False)
-    if state["bit_generator"] != "MT19937":
-        return (lambda n: np.random.randint(0, n)), np.random.random, lambda: None
-
-    bitgen = np.random.MT19937()
-    bitgen.state = state
-    chunk_size = 1 << 16
-    chunk = iter(())
-    n_chunks = 0
-
-    def chunks():
-        nonlocal chunk, n_chunks
-        while True:
-            chunk = iter(bitgen.random_raw(chunk_size).tolist())
-            n_chunks += 1
-            yield chunk
-
-    next_word = itertools.chain.from_iterable(chunks()).__next__
-
-    def randint(n):
-        # Masked rejection sampling, as numpy's random_bounded_uint64_fill
-        high = n - 1
-        if high > 0:
-            mask = (1 << high.bit_length()) - 1
-            value = next_word() & mask
-            while value > high:
-                value = next_word() & mask
-            return value
-        if high < 0:
-            raise ValueError("high <= low")
-        return 0  # numpy does not draw for a range of one
-
-    def random():
-        # 53-bit double, as numpy's mt19937_next_double
-        return ((next_word() >> 5) * 67108864.0 + (next_word() >> 6)) / 9007199254740992.0
-
-    def sync():
-        bitgen.state = state
-        bitgen.random_raw(n_chunks * chunk_size - operator.length_hint(chunk))
-        state["state"] = bitgen.state["state"]
-        np.random.set_state(state)
-
-    return randint, random, sync
-
-
-def grow_cubic(N, boxSize, method="standard"):
+def grow_cubic(N, boxSize, method="standard", legacy_rng=False):
     """
     This function grows a ring or linear polymer on a cubic lattice
     in the cubic box of size boxSize.
@@ -287,7 +229,11 @@ def grow_cubic(N, boxSize, method="standard"):
     N: chain length. Must be even for rings.
     boxSize: size of a box where polymer is generated.
     method: "standard", "linear" or "extended"
-
+    legacy_rng: bool, optional
+        If False (default), random numbers come from a fast generator seeded from ``np.random``, so
+        ``np.random.seed`` still makes the result reproducible. If True, make the same ``np.random``
+        calls in the same order as polychrom did before this argument existed: a given seed then
+        gives the conformation it always gave, but growing takes several times longer.
 
     """
     if N > boxSize**3:
@@ -334,32 +280,43 @@ def grow_cubic(N, boxSize, method="standard"):
     chain = [((x + 1) * side + y + 1) * side + z + 1 for x, y, z in a]
     for site in chain:
         free[site] = 0
-    axis_of_step = {stride[0]: 0, stride[1]: 1, stride[2]: 2}
 
     # Bonds the chain can grow at; a linear chain has no bond from its last site back to its first
     n_bonds = len(chain) - 1 if method == "linear" else len(chain)
-    randint, random, sync = _legacy_random_sampler()
-    try:
-        for i in range((N - len(chain)) // 2):
-            while True:
-                t = randint(n_bonds)
-                t0 = chain[t]
-                t1 = chain[t + 1] if t != len(chain) - 1 else chain[0]
+    sx, sy, sz = stride
+    if legacy_rng:
+        axis_of_step = {sx: 0, sy: 1, sz: 2}
+        randint, random = np.random.randint, np.random.random
+    else:
+        # the four moves perpendicular to a bond, by the index difference of the bond
+        shifts = {sx: (sy, -sy, sz, -sz), sy: (sx, -sx, sz, -sz), sz: (sx, -sx, sy, -sy)}
+        random = pyrandom.Random(int(np.random.randint(0, 2**31))).random
+
+    for i in range((N - len(chain)) // 2):
+        while True:
+            if legacy_rng:
+                t = randint(0, n_bonds)
+            else:
+                # one draw picks both the bond and one of its four moves
+                t, move = divmod(int(random() * 4 * n_bonds), 4)
+            t0 = chain[t]
+            t1 = chain[t + 1] if t != len(chain) - 1 else chain[0]
+            if legacy_rng:
                 cur_direction = axis_of_step[abs(t1 - t0)]
                 while True:
-                    direction = randint(3)
+                    direction = randint(0, 3)
                     if direction != cur_direction:
                         break
                 shift = stride[direction] if random() > 0.5 else -stride[direction]
-                t3 = t0 + shift
-                t4 = t1 + shift
-                if free[t3] and free[t4]:
-                    chain[t + 1 : t + 1] = (t3, t4)
-                    free[t3] = free[t4] = 0
-                    n_bonds += 2
-                    break
-    finally:
-        sync()
+            else:
+                shift = shifts[abs(t1 - t0)][move]
+            t3 = t0 + shift
+            t4 = t1 + shift
+            if free[t3] and free[t4]:
+                chain[t + 1 : t + 1] = (t3, t4)
+                free[t3] = free[t4] = 0
+                n_bonds += 2
+                break
 
     if not chain:
         return np.array([]) - 1
