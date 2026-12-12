@@ -564,9 +564,7 @@ void _mutualSimplifyCpp (
                     cand1.clear();
                     cand2.clear();
                     grid1.query(position1[j], Rtol, cand1);
-                    for (size_t oi = 0; oi < grid1.overflow.size(); oi++) cand1.push_back(grid1.overflow[oi]);
                     grid2.query(position1[j], Rtol, cand2);
-                    for (size_t oi = 0; oi < grid2.overflow.size(); oi++) cand2.push_back(grid2.overflow[oi]);
                     std::sort(cand1.begin(), cand1.end());
                     cand1.erase(std::unique(cand1.begin(), cand1.end()), cand1.end());
                     std::sort(cand2.begin(), cand2.end());
@@ -586,6 +584,18 @@ void _mutualSimplifyCpp (
                             }
                         }
                     if (!breakflag)
+                        for (size_t oi = 0; oi < grid1.overflow.size(); oi++)
+                            {
+                            k = grid1.overflow[oi];
+                            if (k < j-2 || k > j+1)
+                                {
+                                if (k < N1 - 1) k1 = k + 1;
+                                else k1 = 0;
+                                sum = intersect(position1[j-1],position1[j],position1[j+1],position1[k],position1[k1]);
+                                if (sum != 0) { breakflag = true; break; }
+                                }
+                            }
+                    if (!breakflag)
                         {
                         for (size_t ci = 0; ci < cand2.size(); ci++)
                             {
@@ -599,6 +609,15 @@ void _mutualSimplifyCpp (
                                 }
                             }
                         }
+                    if (!breakflag)
+                        for (size_t oi = 0; oi < grid2.overflow.size(); oi++)
+                            {
+                            k = grid2.overflow[oi];
+                            if (k < N2 - 1) k1 = k + 1;
+                            else k1 = 0;
+                            sum = intersect(position1[j-1],position1[j],position1[j+1],position2[k],position2[k1]);
+                            if (sum != 0) { breakflag = true; break; }
+                            }
                     scanned = true;
                     }
                 }
@@ -792,7 +811,6 @@ int _simplifyCpp (double *datax, double *datay, double *dataz, int N)
                     {
                     cand.clear();
                     grid.query(position[j], Rtol, cand);
-                    for (size_t oi = 0; oi < grid.overflow.size(); oi++) cand.push_back(grid.overflow[oi]);
                     std::sort(cand.begin(), cand.end());
                     cand.erase(std::unique(cand.begin(), cand.end()), cand.end());
                     for (size_t ci = 0; ci < cand.size(); ci++)
@@ -811,6 +829,22 @@ int _simplifyCpp (double *datax, double *datay, double *dataz, int N)
                                 }
                             }
                         }
+                    // Overflow segments are longer than the grid's length bound:
+                    // test them unconditionally (the bound does not apply).
+                    if (!breakflag)
+                        for (size_t oi = 0; oi < grid.overflow.size(); oi++)
+                            {
+                            k = grid.overflow[oi];
+                            if (k < j-2 || k > j+1)
+                                {
+                                if (k < N-1) k1 = k+1;
+                                else k1 = 0;
+                                sum = intersect(
+                                    position[j-1],position[j],position[j+1],
+                                    position[k],position[k1]);
+                                if (sum!=0) { breakflag = true; break; }
+                                }
+                            }
                     scanned = true;
                     }
                 }
