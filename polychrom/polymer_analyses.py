@@ -674,6 +674,9 @@ def getLinkingNumber(
     - The linking number is undefined for open chains
     - Expected O(N+M) when the projected rings are spatially separated (2D bbox
       grid); O(N*M) worst case when their projections overlap densely
+    - Degenerate projected pairs (parallel/collinear segments, e.g. axis-aligned
+      lattice data with randomOffset=False) are ignored; keep the default jitter
+      for a generic projection
     - Originally ported from openmmlib
 
     See Also

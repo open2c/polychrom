@@ -175,10 +175,6 @@ static inline unsigned long long hashCell(long long ix, long long iy, long long 
     return hashCell(ix, iy) ^ (unsigned long long)iz * 83492791ULL;
 }
 
-static inline unsigned long long cellKey(long long ix, long long iy, long long iz) {
-    return hashCell(ix, iy, iz);
-}
-
 struct Grid3D {
     double cell;
     double longLen;
@@ -203,7 +199,7 @@ struct Grid3D {
                 overflow.push_back(i);
             } else {
                 if (len > maxGridLen) maxGridLen = len;
-                unsigned long long k = cellKey(cellIndex(pts[i].x, cell),
+                unsigned long long k = hashCell(cellIndex(pts[i].x, cell),
                                                cellIndex(pts[i].y, cell),
                                                cellIndex(pts[i].z, cell));
                 keyOf[i] = k;
@@ -235,16 +231,22 @@ struct Grid3D {
             return;
         }
         if (len > maxGridLen) maxGridLen = len;
-        unsigned long long k = cellKey(cellIndex(p.x, cell),
+        unsigned long long k = hashCell(cellIndex(p.x, cell),
                                        cellIndex(p.y, cell),
                                        cellIndex(p.z, cell));
         keyOf[idx] = k;
         buckets[k].push_back(idx);
     }
 
-    void query(const point& c, double radius, vector<int>& out) const {
-        if (cell <= 0) return;
-        long long q = (long long)ceil(radius / cell);
+    // false means the query block is too large (or the ratio is not finite);
+    // the caller falls back to a full scan. The ratio is checked in double
+    // before any integer cast: a finite radius/cell above 2^63 is undefined
+    // and would otherwise turn into LLONG_MIN, which passes a q <= 2 test.
+    bool query(const point& c, double radius, vector<int>& out) const {
+        if (!(cell > 0)) return false;
+        double qd = ceil(radius / cell);
+        if (!(qd >= 0 && qd <= 2)) return false;
+        long long q = (long long)qd;
         long long cx = cellIndex(c.x, cell);
         long long cy = cellIndex(c.y, cell);
         long long cz = cellIndex(c.z, cell);
@@ -252,13 +254,14 @@ struct Grid3D {
             for (long long dy = -q; dy <= q; dy++) {
                 for (long long dz = -q; dz <= q; dz++) {
                     unordered_map<unsigned long long, vector<int> >::const_iterator it =
-                        buckets.find(cellKey(cx + dx, cy + dy, cz + dz));
+                        buckets.find(hashCell(cx + dx, cy + dy, cz + dz));
                     if (it != buckets.end()) {
                         out.insert(out.end(), it->second.begin(), it->second.end());
                     }
                 }
             }
         }
+        return true;
     }
 };
 
@@ -284,7 +287,11 @@ int _gridSelftestCpp(double *datax, double *datay, double *dataz, int N,
     vector<int> out;
     for (int j = 0; j < N; j++) {
         out.clear();
-        g.query(p[j], radius, out);
+        if (!g.query(p[j], radius, out)) {
+            // The query block is infeasible (mixed scales): mirror the
+            // production fallback by testing everything.
+            for (int k = 0; k < N; k++) out.push_back(k);
+        }
         // production scans overflow unconditionally; mirror that here
         for (size_t oi = 0; oi < g.overflow.size(); oi++) out.push_back(g.overflow[oi]);
         std::sort(out.begin(), out.end());
@@ -307,10 +314,6 @@ struct Grid2D {
     double eps;
     unordered_map<unsigned long long, vector<int> > buckets;
     vector<int> overflow;
-
-    static unsigned long long cell2Key(long long ix, long long iy) {
-        return hashCell(ix, iy);
-    }
 
     void insertSeg(const point& a, const point& b, int idx) {
         if (!std::isfinite(cell) || cell <= 0) { overflow.push_back(idx); return; }
@@ -336,7 +339,7 @@ struct Grid2D {
         long long y0 = (long long)fy0, y1 = (long long)fy1;
         for (long long x = x0; x <= x1; x++) {
             for (long long y = y0; y <= y1; y++) {
-                buckets[cell2Key(x, y)].push_back(idx);
+                buckets[hashCell(x, y)].push_back(idx);
             }
         }
     }
@@ -361,7 +364,7 @@ struct Grid2D {
         for (long long x = x0; x <= x1; x++) {
             for (long long y = y0; y <= y1; y++) {
                 unordered_map<unsigned long long, vector<int> >::const_iterator it =
-                    buckets.find(cell2Key(x, y));
+                    buckets.find(hashCell(x, y));
                 if (it != buckets.end()) {
                     for (size_t t = 0; t < it->second.size(); t++) {
                         int idx = it->second[t];
@@ -597,7 +600,7 @@ void _mutualSimplifyCpp (
     bool useGrid = false;
     Grid3D grid1, grid2;
     vector<int> cand1, cand2;
-    if (N1 >= 1000 && N2 > 0)
+    if ((forceGrid != 0 || N1 >= 1000) && N2 > 0)
         {
         int total = N1 + N2;
         vector<double> lens(total);
@@ -641,13 +644,10 @@ void _mutualSimplifyCpp (
                 {
                 double Rtol = queryRadius(position1[j], position1[j-1], position1[j+1],
                                           max(grid1.maxGridLen, grid2.maxGridLen));
-                long long q = (grid1.cell > 0) ? (long long)ceil(Rtol / grid1.cell) : 99;
-                if (q <= 2)
+                cand1.clear();
+                cand2.clear();
+                if (grid1.query(position1[j], Rtol, cand1) && grid2.query(position1[j], Rtol, cand2))
                     {
-                    cand1.clear();
-                    cand2.clear();
-                    grid1.query(position1[j], Rtol, cand1);
-                    grid2.query(position1[j], Rtol, cand2);
                     std::sort(cand1.begin(), cand1.end());
                     cand1.erase(std::unique(cand1.begin(), cand1.end()), cand1.end());
                     std::sort(cand2.begin(), cand2.end());
@@ -879,11 +879,9 @@ int _simplifyCpp (double *datax, double *datay, double *dataz, int N, int forceG
             if (useGrid)
                 {
                 double Rtol = queryRadius(position[j], position[j-1], position[j+1], grid.maxGridLen);
-                long long q = (grid.cell > 0) ? (long long)ceil(Rtol / grid.cell) : 99;
-                if (q <= 2)
+                cand.clear();
+                if (grid.query(position[j], Rtol, cand))
                     {
-                    cand.clear();
-                    grid.query(position[j], Rtol, cand);
                     std::sort(cand.begin(), cand.end());
                     cand.erase(std::unique(cand.begin(), cand.end()), cand.end());
                     for (size_t ci = 0; ci < cand.size(); ci++)
@@ -946,7 +944,7 @@ int _simplifyCpp (double *datax, double *datay, double *dataz, int N, int forceG
 		        }
 		else
 		{
-			k+= max(((int)(dd / maxdist) - 3), 0);
+			if (maxdist > 0) k += max(((int)(dd / maxdist) - 3), 0);
 		}
                 }
             if (breakflag ==false)

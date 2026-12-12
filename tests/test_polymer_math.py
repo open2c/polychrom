@@ -395,7 +395,7 @@ def _lk_bruteforce(a, b):
         z1 = P1[..., 2] + t1 * V1[..., 2]
         z2 = P2[..., 2] + t2 * V2[..., 2]
         contrib = np.where(z1 >= z2, sign, -sign)
-    return int(np.where(valid, contrib, 0).sum()) // 2
+    return int(int(np.where(valid, contrib, 0).sum()) / 2)
 
 
 class TestNx3Convention:
@@ -573,6 +573,25 @@ class TestGrid:
             long_len = float(np.median(lens) * 0.5)  # many segments overflow
             assert pm._grid_selftest(pts, cell=1.0, radius=2.0, moves=50, seed=1, long_len=long_len) == 0
 
+    def test_grid_infeasible_radius_falls_back(self):
+        """A finite radius/cell beyond int64 must fall back, not wrap to LLONG_MIN."""
+        from polychrom import _polymer_math as pm
+
+        pts = np.random.default_rng(5).normal(size=(50, 3))
+        assert pm._grid_selftest(pts, cell=1e-9, radius=1e12) == 0
+
+    def test_mixed_scale_simplify_uses_fallback(self):
+        """The production grid path must survive a finite mixed-scale input."""
+        from polychrom import _polymer_math as pm
+
+        t = np.linspace(0, 2 * np.pi, 2100, endpoint=False)
+        ring = np.column_stack([np.cos(t), np.sin(t), np.zeros_like(t)])
+        ring[0] = [1e18, 0.0, 0.0]
+        ring[1] = [1e18, 1e18, 0.0]
+        ring[2] = [1e18, 0.0, 1e18]
+        out = pm.simplifyPolymer(ring)  # N >= 2048: grid setup, infeasible radius
+        assert len(out) >= 3
+
     def test_grid_degenerate(self):
         """Zero-size, 1-point, 1e9/1e-9 and 1e18/1e-18 inputs stay complete."""
         from polychrom import _polymer_math as pm
@@ -619,3 +638,13 @@ class TestForcedGridTopology:
             if len(a) == la and len(b) == lb:
                 break
         assert getLinkingNumber(a, b, simplify=False, randomOffset=True) == before
+
+    def test_forced_grid_handles_overflow_segment(self):
+        """Force the grid on a ring with one very long edge (overflow path)."""
+        from polychrom import _polymer_math as pm
+
+        rng = np.random.default_rng(6)
+        ring = rng.normal(size=(300, 3))
+        ring[-1] = ring[-2] + np.array([0.0, 0.0, 100.0])
+        out = pm.simplifyPolymer(ring, force_grid=1)
+        assert len(out) >= 3
