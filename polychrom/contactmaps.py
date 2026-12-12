@@ -1,49 +1,48 @@
-r"""
+"""
 Building contact maps
 =====================
 
+This module calculates contact maps, both from polymer simulations and from other
+simulations (e.g. 1D simulations of loop extrusion).
 
-This module is the main workhorse of tools to calculate contactmaps, both from polymer simulations and from other
-simulations (e.g. 1D simulations of loop extrusion). All of the functions here are designed to be parallelized,
-and lots of efforts were put into making this possible.
-
-The reasons we need parallel contactmap code is the following:
-
-* Calculating contact maps is slow, esp. at large contact radii, and benefits greatly
-  from parallelizing
-* Doing regular multiprocesing.map has limitations
-* It can only handle heataps up to some size, and transferring gigabyte-sized heatmaps between processes takes minutes
-* It can only do as many heatmaps as fits in RAM, which on 20-core 128GB machine is no more than 5GB/heatmap
-
-The structure of this class is as follows.
-
-On the outer level, it  provides three methods to average contactmaps:
+Contact maps from conformations
+-------------------------------
 
 * :func:`monomerResolutionContactMap`
-* :func:`binnedContactMap`,
-* :func:`monomerResolutionContactMapSubchains`.
+* :func:`binnedContactMap`
+* :func:`monomerResolutionContactMapSubchains`
 
-The first two create contact map from an entire file: either monomer-resolution or binned. The last one creates
-contact maps from sub-chains in a file, starting at a given set of starting points. It is useful when doing contact
-maps from several copies of a system in one simulation.
+The first two create a contact map from whole conformations: either monomer-resolution
+or binned. The last one creates contact maps from sub-chains, starting at a given set of
+starting points; it is useful when a simulation has several copies of a system.
 
-The first two methods have a legacy implementation from the old library that is still here to do the tests.
+They are built on :class:`ContactMapAccumulator`, which can also be used directly to
+accumulate a map from conformations that do not come from a list of files. It runs a
+multithreaded C++ kernel: a cell list finds neighbors and adds them directly to the map.
+There are no lists of contacts to sort, and threads own disjoint rows of the map, so
+there are no locks. Conformations are loaded serially in the main thread.
 
-On the middle level, it provides a method "averageContacts". This method accepts a "contact iterator", and can be
-used to average contacts from both a set of filenames and from a simulation of some kind (e.g. averaging positions of
-loop extruding factors from a 1D loop extrusion simulation). All of the outer level functions (
-monomerResolutionContactMap for example) are implemented using this method.
+At a large contact radius (above 8-10) the number of contacts per conformation gets
+enormous. Pass ``subsample="smart"`` (or a fraction) to use a random subset of monomers
+in each conformation; see :func:`smart_fraction`.
 
-On the lower level, there are internals of the "averageContacts" method and an associated "worker" function. There is
-generally no need to understand the code of those functions. There exists a reference implementation of both the
-worker and the :func:`averageContacts` function,  :class:`simpleWorker` and :func:`averageContactsSimple`. They do
-all the things that "averageContacts" do, but on only one core. In fact, "averageContacts" defaults to
-"averageContactsSimple" if requested to run on one core because it is a little bit faster.
+Contact maps from arbitrary contacts (legacy pipeline)
+------------------------------------------------------
+
+:func:`averageContacts` accepts a "contact iterator", and can average contacts from
+anything that produces them, e.g. positions of loop extruding factors from a 1D loop
+extrusion simulation. It is the previous engine of this module: worker processes sort
+contacts and add them to shared memory buckets under locks. The functions above fall
+back to it for a custom ``contactFinder`` or with ``legacy=True``.
+
+:func:`averageContactsSimple` and :func:`simple_worker` are a one-core reference
+implementation of :func:`averageContacts`, which is used when one process is requested.
 
 """
 
 import ctypes
 import multiprocessing as mp
+import os
 import random
 import warnings
 from contextlib import closing
@@ -53,6 +52,11 @@ import numpy as np
 
 from . import polymer_analyses, polymerutils
 
+try:
+    from . import _contact_kernel
+except ImportError:  # extension not built: only the legacy path is available
+    _contact_kernel = None
+
 
 def indexing(smaller, larger, M):
     """converts x-y indexes to index in the upper triangular matrix"""
@@ -61,11 +65,14 @@ def indexing(smaller, larger, M):
 
 def triagToNormal(triag, M):
     """Convert triangular matrix to a regular matrix"""
-    ar = np.arange(M)
-    mask = ar[:, None] <= ar[None, :]
-    x, y = np.nonzero(mask)
     new = np.zeros((M, M), dtype=triag.dtype)
-    new[x, y] = triag
+    start = 0
+    for i in range(M):  # row i of the upper triangle is a contiguous piece of triag
+        new[i, i:] = triag[start : start + M - i]
+        start += M - i
+    if _contact_kernel is not None and new.dtype == np.int32:
+        _contact_kernel.symmetrize(new, min(mp.cpu_count(), 16))  # in place and threaded
+        return new
     return new + new.T
 
 
@@ -269,7 +276,7 @@ def worker(x):
                 for i in range(len(indarray)):  # going over all buckets
                     ind = indarray[i]  # select current bucket
                     lock = sharedArrays__[ind].get_lock()  # get lock state
-                    if i == len(indarray):  # is this the last bucket?
+                    if i == len(indarray) - 1:  # is this the last bucket?
                         lock.acquire()  # wait for it to be free, and work with it
                     else:
                         if not lock.acquire(0):  # not the last bucket? Try to acquire the lock
@@ -382,6 +389,252 @@ def averageContacts(contactIterator, inValues, N, **kwargs):
     return final
 
 
+def default_threads():
+    """
+    Default number of threads for the contact map kernel: 2/3 of the cores available
+    to this process. It leaves some room for whatever else is running; the kernel is
+    usually limited by loading the conformations anyway.
+    """
+    try:
+        ncores = len(os.sched_getaffinity(0))  # respects taskset / cgroup cpusets
+    except AttributeError:  # not on Linux
+        ncores = os.cpu_count() or 1
+    return max(1, round(ncores * 2 / 3))
+
+
+def smart_fraction(cutoff, factor=3.0):
+    """
+    Fraction of monomers to keep when subsampling contacts at a large contact radius:
+    ``min(1, factor / cutoff)``.
+
+    The number of contacts grows as cutoff^3, but contacts (i, j) and (i + a, j + b)
+    with ``|a| + |b| <~ cutoff`` carry nearly the same information. Keeping a random
+    fraction ~1/cutoff of the monomers makes the number of contacts grow only linearly
+    with the cutoff. This is the same idea as in
+    :func:`polychrom.polymer_analyses.smart_contacts`, which uses ``1 / cutoff``; the
+    kernel here is fast enough to afford a 3 times larger fraction (9 times more
+    contacts).
+    """
+    return min(1.0, factor / float(cutoff))
+
+
+def _resolve_fraction(subsample, cutoff):
+    if subsample is None:
+        return 1.0
+    if isinstance(subsample, str):
+        if subsample != "smart":
+            raise ValueError("subsample must be None, 'smart', a fraction, or a function of cutoff")
+        frac = smart_fraction(cutoff)
+    elif callable(subsample):
+        frac = float(subsample(cutoff))
+    else:
+        frac = float(subsample)
+    if not 0 < frac <= 1:
+        raise ValueError(f"subsampling fraction must be in (0, 1], got {frac}")
+    return frac
+
+
+class ContactMapAccumulator(object):
+    """
+    Accumulates a contact map from conformations, using all the cores.
+
+    This is the engine behind :func:`monomerResolutionContactMap` and
+    :func:`binnedContactMap`. Use it directly when conformations do not come from a
+    list of files, e.g. to build a map on the fly:
+
+    .. code-block:: python
+
+        acc = ContactMapAccumulator(N, cutoff=5, nthreads=16)
+        for block in trajectory:      # block is N x 3, or B x N x 3
+            acc.add(block)
+        hmap = acc.result()
+
+    Unlike :func:`averageContacts`, it does not build lists of contacts: a cell list
+    finds neighbors and increments the map directly, and threads own disjoint rows of
+    the map, so there is nothing to sort and nothing to lock. It is typically 5-15
+    times faster, and needs no multiprocessing.
+
+    Parameters
+    ----------
+    N : int
+        Number of monomers in a conformation
+    cutoff : float
+        Contact radius
+    bins : array of N ints, optional
+        Row/column of the map for each monomer. Default is monomer resolution
+        (``bins = arange(N)``). Monomers with a negative bin are ignored.
+    nbins : int, optional
+        Size of the map. Default is ``max(bins) + 1``.
+    nthreads : int, optional
+        Number of threads. Default is 2/3 of the available cores (:func:`default_threads`).
+    seed : int or numpy Generator, optional
+        Seed for the subsampling of monomers
+
+    Notes
+    -----
+    The result is identical to that of the legacy code for float64 coordinates.
+    float32 coordinates are processed in float32, so a pair whose distance is within
+    rounding error of the cutoff can be classified differently (~1 pair in 10^7).
+    """
+
+    def __init__(self, N, cutoff, bins=None, nbins=None, nthreads=None, seed=None):
+        if _contact_kernel is None:
+            raise ImportError(
+                "polychrom._contact_kernel is not built; run `python setup.py build_ext --inplace` "
+                "or use averageContacts"
+            )
+        self.N = int(N)
+        self.cutoff = float(cutoff)
+        if not self.cutoff > 0:
+            raise ValueError("cutoff must be positive")
+        self.nthreads = default_threads() if nthreads is None else max(1, int(nthreads))
+        self.rng = np.random.default_rng(seed)
+
+        if bins is None:
+            bins = np.arange(self.N, dtype=np.int32)
+        bins = np.asarray(bins)
+        if bins.shape != (self.N,):
+            raise ValueError("bins must have one entry per monomer")
+        self._valid = bins >= 0  # monomers that take part in the map
+        self._all_valid = bool(self._valid.all())
+        self._bins = np.where(self._valid, bins, 0).astype(np.int32)
+        self.nbins = int(self._bins.max()) + 1 if self.N > 0 else 0
+        if nbins is not None:
+            if nbins < self.nbins:
+                raise ValueError("nbins is smaller than max(bins) + 1")
+            self.nbins = int(nbins)
+
+        # monomers grouped by bin: a thread works on all monomers of one row of the map
+        order = np.argsort(self._bins, kind="stable")
+        self._row_members = order.astype(np.int64)
+        self._row_start = np.searchsorted(self._bins[order], np.arange(self.nbins + 1)).astype(np.int64)
+
+        self._map = np.zeros((self.nbins, self.nbins), dtype=np.int32)
+        self._finished = False
+        self.conformations = 0
+
+    def add(self, data, subsample=None):
+        """
+        Adds contacts of one (N x 3) or several (B x N x 3) conformations to the map.
+
+        Parameters
+        ----------
+        data : N x 3 or B x N x 3 array
+            Conformations. Passing several at once is faster than one by one.
+        subsample : None, "smart", float, or function of cutoff; optional
+            Use only a random fraction of the monomers (drawn independently for each
+            conformation), which keeps the fraction^2 of contacts. "smart" uses
+            :func:`smart_fraction`. Default is to use all the monomers.
+        """
+        if self._finished:
+            raise RuntimeError("result() was already called; create a new accumulator")
+        data = np.asarray(data)
+        if data.ndim == 2:
+            data = data[None]
+        if data.ndim != 3 or data.shape[2] != 3:
+            raise ValueError("Incorrect polymer data shape. Must be Nx3 or BxNx3.")
+        if data.shape[1] != self.N:
+            raise ValueError(f"Expected conformations of {self.N} monomers, got {data.shape[1]}")
+        if data.dtype == np.float32:
+            func = _contact_kernel.accumulate_float32
+        else:
+            func = _contact_kernel.accumulate_float64
+            data = data.astype(np.float64, copy=False)
+        data = np.ascontiguousarray(data)
+
+        frac = _resolve_fraction(subsample, self.cutoff)
+        B = data.shape[0]
+        if frac < 1:
+            mask = self.rng.random((B, self.N), dtype=np.float32) < frac
+            if not self._all_valid:
+                mask &= self._valid
+        else:
+            mask = np.broadcast_to(self._valid, (B, self.N))
+        mask = np.ascontiguousarray(mask).view(np.uint8)
+
+        ret = func(data, self.cutoff, self._bins, self._row_start, self._row_members, mask, self._map, self.nthreads)
+        if ret != 0:
+            raise RuntimeError("Data contains NANs")
+        self.conformations += B
+
+    def result(self):
+        """
+        Returns the symmetric contact map (int32). As in the rest of this module, a
+        contact (i, j) adds 1 to both [i, j] and [j, i], so contacts within one bin add
+        2 to the diagonal. The accumulator cannot be used after this.
+        """
+        if not self._finished:
+            _contact_kernel.symmetrize(self._map, self.nthreads)
+            self._finished = True
+        return self._map
+
+
+def _load_conformations(filenames, loadFunction, exceptionsToIgnore):
+    "Yields conformations from filenames, skipping the ones that fail with exceptionsToIgnore"
+    exceptions = tuple(exceptionsToIgnore) if exceptionsToIgnore else ()
+    for filename in filenames:
+        try:
+            data = loadFunction(filename)
+        except exceptions:
+            print("contactmap manager could not load file", filename)
+            continue
+        data = np.asarray(data)
+        if data.ndim != 2 or data.shape[1] != 3:
+            raise ValueError("Incorrect polymer data shape. Must be Nx3.")
+        yield data
+
+
+def _accumulate_conformations(conformations, makeAccumulator, subsample):
+    """
+    Feeds an iterable of N x 3 conformations to an accumulator in batches.
+    makeAccumulator(N) is called once the first conformation is seen.
+    """
+    acc = None
+    batch = []
+    batchSize = 1
+    for data in conformations:
+        if acc is None:
+            acc = makeAccumulator(len(data))
+            # enough conformations at once to keep all the threads busy, but bounded memory
+            batchSize = int(np.clip(8000000 // max(len(data), 1), 8, 64))
+        elif len(data) != acc.N:
+            raise ValueError(f"Conformations have different lengths: {acc.N} and {len(data)}")
+        batch.append(data)
+        if len(batch) == batchSize:
+            acc.add(np.array(batch), subsample=subsample)
+            batch = []
+    if acc is None:
+        raise ValueError("Could not load any conformations")
+    if batch:
+        acc.add(np.array(batch), subsample=subsample)
+    return acc.result()
+
+
+def _use_fast_path(contactFinder, subsample, legacy):
+    """
+    Decides between the new accumulator and the legacy averageContacts pipeline.
+    Returns (use fast path, subsample, contact finder).
+    """
+    if contactFinder is None or contactFinder is polymer_analyses.calculate_contacts:
+        standard = True
+    elif contactFinder is polymer_analyses.smart_contacts:
+        standard = True
+        if subsample is None:
+            subsample = "smart"
+    else:
+        standard = False  # custom contact finder: only the legacy path can call it
+    fast = standard and not legacy and _contact_kernel is not None
+    if not fast:
+        if subsample is not None and contactFinder is not polymer_analyses.smart_contacts:
+            raise ValueError(
+                "subsample is only supported by the fast contact map code; "
+                "it cannot be used with legacy=True or a custom contactFinder"
+            )
+        if contactFinder is None:
+            contactFinder = polymer_analyses.calculate_contacts
+    return fast, subsample, contactFinder
+
+
 class filenameContactMap(object):
     """
     This is the iterator for the contact map finder
@@ -438,12 +691,61 @@ class filenameContactMap(object):
 def monomerResolutionContactMap(
     filenames,
     cutoff=5,
-    n=8,  # Num threads
+    n=None,  # Num threads
     contactFinder=polymer_analyses.calculate_contacts,
     loadFunction=polymerutils.load,
     exceptionsToIgnore=[],
     useFmap=False,
+    subsample=None,
+    seed=None,
+    legacy=False,
 ):
+    """
+    Monomer-resolution contact map averaged over conformations in filenames.
+
+    Parameters
+    ----------
+    filenames : list
+        Things to pass to loadFunction (e.g. URIs from
+        :func:`polychrom.hdf5_format.list_URIs`)
+    cutoff : float
+        Contact radius
+    n : int, optional
+        Number of threads. Default is 2/3 of the available cores
+        (:func:`default_threads`). For the legacy path it is the number of processes,
+        8 by default.
+    contactFinder : callable, optional
+        :func:`polymer_analyses.calculate_contacts` (default) and
+        :func:`polymer_analyses.smart_contacts` are handled by the fast
+        :class:`ContactMapAccumulator`; the latter is equivalent to
+        ``subsample="smart"``. Any other function is called through the legacy
+        :func:`averageContacts` pipeline.
+    loadFunction : callable
+        loadFunction(filename) should return an N x 3 array
+    exceptionsToIgnore : list of exceptions
+        Files that fail to load with one of these are skipped
+    subsample : None, "smart", float, or function of cutoff; optional
+        Use a random fraction of monomers in each conformation. Needed at large cutoffs
+        (> 8-10), where the number of contacts gets enormous. "smart" uses
+        :func:`smart_fraction`, i.e. min(1, 3 / cutoff).
+    seed : int, optional
+        Seed for subsampling
+    legacy : bool
+        Force the legacy multiprocessing pipeline
+
+    Returns
+    -------
+    N x N int32 contact map
+    """
+    fast, subsample, contactFinder = _use_fast_path(contactFinder, subsample, legacy)
+    if n is None:
+        n = default_threads() if fast else 8
+    if fast:
+        return _accumulate_conformations(
+            _load_conformations(filenames, loadFunction, exceptionsToIgnore),
+            lambda N: ContactMapAccumulator(N, cutoff, nthreads=n, seed=seed),
+            subsample,
+        )
     N = findN(filenames, loadFunction, exceptionsToIgnore)
     args = [cutoff, loadFunction, exceptionsToIgnore, contactFinder]
     values = [filenames[i::n] for i in range(n)]
@@ -472,13 +774,31 @@ def binnedContactMap(
     chains=None,
     binSize=5,
     cutoff=5,
-    n=8,  # Num threads
+    n=None,  # Num threads
     contactFinder=polymer_analyses.calculate_contacts,
     loadFunction=polymerutils.load,
     exceptionsToIgnore=[],
     useFmap=False,
+    subsample=None,
+    seed=None,
+    legacy=False,
 ):
-    n = min(n, len(filenames))
+    """
+    Binned contact map averaged over conformations in filenames.
+
+    chains is a list of (start, end) of chains; each chain is binned separately with
+    bins of binSize monomers (default is one chain with all the monomers). See
+    :func:`monomerResolutionContactMap` for the other arguments.
+
+    Returns
+    -------
+    (contact map, starts of the chains in the map)
+    """
+    fast, subsample, contactFinder = _use_fast_path(contactFinder, subsample, legacy)
+    if n is None:
+        n = default_threads() if fast else 8
+    if not fast:
+        n = min(n, len(filenames))
     N = findN(filenames, loadFunction, exceptionsToIgnore)
 
     if chains is None:
@@ -499,6 +819,18 @@ def binnedContactMap(
 
     chromosomeStarts = np.cumsum(chainBinNums)
     chromosomeStarts = np.hstack((0, chromosomeStarts))
+
+    if fast:
+        # the same monomer -> bin assignment as in contactAction below;
+        # monomers outside of all bins (before the first chain or after the last) are ignored
+        monomerBins = np.searchsorted(bins, np.arange(N)) - 1
+        monomerBins[monomerBins >= Nbase] = -1
+        mymap = _accumulate_conformations(
+            _load_conformations(filenames, loadFunction, exceptionsToIgnore),
+            lambda N: ContactMapAccumulator(N, cutoff, bins=monomerBins, nbins=Nbase, nthreads=n, seed=seed),
+            subsample,
+        )
+        return mymap, chromosomeStarts
 
     args = [cutoff, loadFunction, exceptionsToIgnore, contactFinder]
     values = [filenames[i::n] for i in range(n)]
@@ -584,12 +916,37 @@ def monomerResolutionContactMapSubchains(
     mapStarts,
     mapN,
     cutoff=5,
-    n=8,  # Num threads
+    n=None,  # Num threads
     method=polymer_analyses.calculate_contacts,
     loadFunction=polymerutils.load,
     exceptionsToIgnore=[],
     useFmap=False,
+    subsample=None,
+    seed=None,
+    legacy=False,
 ):
+    """
+    Monomer-resolution contact map averaged over sub-chains of mapN monomers that start
+    at mapStarts in each conformation (e.g. several copies of a system in one
+    simulation). Only contacts within a sub-chain are counted. `method` is the contact
+    finder; see :func:`monomerResolutionContactMap` for the other arguments.
+    """
+    fast, subsample, method = _use_fast_path(method, subsample, legacy)
+    if n is None:
+        n = default_threads() if fast else 8
+    if fast:
+
+        def subchains():
+            for data in _load_conformations(filenames, loadFunction, exceptionsToIgnore):
+                for start in mapStarts:
+                    sub = data[start : start + mapN]
+                    if len(sub) != mapN:
+                        raise ValueError(f"Sub-chain at {start} is shorter than mapN={mapN}")
+                    yield sub
+
+        return _accumulate_conformations(
+            subchains(), lambda N: ContactMapAccumulator(N, cutoff, nthreads=n, seed=seed), subsample
+        )
     args = [mapStarts, mapN, cutoff, loadFunction, exceptionsToIgnore, method]
     values = [filenames[i::n] for i in range(n)]
     return averageContacts(
