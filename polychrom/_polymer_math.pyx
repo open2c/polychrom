@@ -1,4 +1,4 @@
-# distutils: language=c++ 
+# distutils: language=c++
 
 cimport cython
 
@@ -7,12 +7,12 @@ import numpy as np
 
 cdef extern from "__polymer_math.h":
     long int _getLinkingNumberCpp(int M, double *olddata, int N)
-    void _mutualSimplifyCpp ( 
+    void _mutualSimplifyCpp (
         double *datax1, double *datay1, double *dataz1, int N1,
         double *datax2, double *datay2, double *dataz2, int N2,
         long *ret, int forceGrid
     )
-    int _simplifyCpp (double *datax, double *datay, double *dataz, int N, int forceGrid) 
+    int _simplifyCpp (double *datax, double *datay, double *dataz, int N, int forceGrid)
     int _gridSelftestCpp (double *datax, double *datay, double *dataz, int N,
                           double cell, double radius, int moves, int seed, double longLen)
 
@@ -107,7 +107,7 @@ def simplifyPolymer(data, force_grid=0):
     cdef double[:] datax = np.array(data[0], float, order="C")
     cdef double[:] datay = np.array(data[1], float, order="C")
     cdef double[:] dataz = np.array(data[2], float, order="C")
-    
+
     cdef int N = len(datax)
 
     new_N = _simplifyCpp(&datax[0], &datay[0], &dataz[0], N, int(force_grid))

@@ -485,7 +485,7 @@ long int _getLinkingNumberCpp(int M, double *olddata, int N) {
 }
 
 
-void _mutualSimplifyCpp ( 
+void _mutualSimplifyCpp (
     double *datax1, double *datay1, double *dataz1, int N1,
     double *datax2, double *datay2, double *dataz2, int N2,
     long *ret, int forceGrid
@@ -542,7 +542,7 @@ void _mutualSimplifyCpp (
     bool useGrid = false;
     Grid3D grid1, grid2;
     vector<int> cand1, cand2;
-    if (N2 > 0)
+    if (N1 >= 1000 && N2 > 0)
         {
         int total = N1 + N2;
         vector<double> lens(total);
@@ -756,7 +756,7 @@ void _mutualSimplifyCpp (
 }
 
 
-int _simplifyCpp (double *datax, double *datay, double *dataz, int N, int forceGrid) 
+int _simplifyCpp (double *datax, double *datay, double *dataz, int N, int forceGrid)
 {
     int M = 0;
     int k1;
@@ -796,7 +796,7 @@ int _simplifyCpp (double *datax, double *datay, double *dataz, int N, int forceG
         bool useGrid = false;
         Grid3D grid;
         vector<int> cand;
-        if (((forceGrid != 0) || (!gridRejected && N >= 256)) && maxdist > 0)
+        if (((forceGrid != 0) || (!gridRejected && N >= 2048)) && maxdist > 0)
             {
             vector<double> lens(N);
             for (i = 0; i < N; i++) lens[i] = dist(position[i], position[(i+1)%N]);
