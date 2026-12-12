@@ -471,9 +471,9 @@ class TestSimplificationCorrectness:
         from polychrom.starting_conformations import grow_cubic
 
         np.random.seed(0)
-        a = np.array(grow_cubic(500, 11), dtype=float)
+        a = np.array(grow_cubic(500, 11, legacy_rng=True), dtype=float)
         np.random.seed(1)
-        b = np.array(grow_cubic(500, 11), dtype=float) + np.array([100.0, 0, 0])
+        b = np.array(grow_cubic(500, 11, legacy_rng=True), dtype=float) + np.array([100.0, 0, 0])
         ra, rb = mutualSimplify(a, b)
         assert len(ra) >= 3 and len(rb) >= 3
 

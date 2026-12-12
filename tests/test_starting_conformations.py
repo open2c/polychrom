@@ -116,33 +116,46 @@ class TestGrowCubic:
         ],
     )
     def test_grow_cubic_reproducible(self, N, method, digest, next_draw):
-        """Test that a seed gives the same conformation and random state as before (values from 0cd8519)"""
+        """Test that legacy_rng=True gives the same conformation and random state as before (values from 0cd8519)"""
         import hashlib
 
         np.random.seed(42)
-        polymer = starting_conformations.grow_cubic(N, 15, method)
+        polymer = starting_conformations.grow_cubic(N, 15, method, legacy_rng=True)
         assert hashlib.sha256(np.ascontiguousarray(polymer, dtype="<i8").tobytes()).hexdigest()[:16] == digest
         assert np.random.randint(0, 2**31) == next_draw
 
-    def test_legacy_random_sampler(self):
-        """Test that the sampler behind grow_cubic draws exactly like np.random"""
-        sizes = [1, 2, 3, 4, 7, 1000, 65537, 2**31 + 1] * 3000  # more than one chunk of words
-        for seed in range(3):
-            np.random.seed(seed)
-            np.random.standard_normal()  # leaves a cached Gaussian in the state
-            randint, random, sync = starting_conformations._legacy_random_sampler()
-            fast = [(randint(n), random()) for n in sizes]
-            sync()
-            fast_state = np.random.get_state()
+    @pytest.mark.parametrize("method, N", [("standard", 1000), ("extended", 1000), ("linear", 1001)])
+    def test_grow_cubic_default_rng(self, method, N):
+        """Test that the default generator follows np.random.seed and gives a valid conformation"""
+        boxSize = 15
+        np.random.seed(7)
+        polymer = starting_conformations.grow_cubic(N, boxSize, method)
+        np.random.seed(7)
+        assert np.array_equal(polymer, starting_conformations.grow_cubic(N, boxSize, method))
+        np.random.seed(8)
+        assert not np.array_equal(polymer, starting_conformations.grow_cubic(N, boxSize, method))
 
-            np.random.seed(seed)
-            np.random.standard_normal()
-            slow = [(np.random.randint(0, n), np.random.random()) for n in sizes]
-            slow_state = np.random.get_state()
+        assert polymer.shape == (N, 3)
+        assert len(np.unique(polymer, axis=0)) == N
+        assert polymer.min() >= (-1 if method == "linear" else 0)
+        assert polymer.max() <= (boxSize if method == "linear" else boxSize - 1)
+        bonds = np.abs(np.diff(polymer, axis=0)).sum(axis=1)
+        assert np.all(bonds == 1)
+        if method != "linear":
+            assert np.abs(polymer[0] - polymer[-1]).sum() == 1
 
-            assert fast == slow
-            assert fast_state[2:] == slow_state[2:]
-            assert np.array_equal(fast_state[1], slow_state[1])
+    def test_grow_cubic_default_rng_moves_uniform(self):
+        """Test that the first move of the default generator picks each possible (bond, move) pair equally"""
+        np.random.seed(0)
+        counts = {}
+        for _ in range(8000):
+            polymer = starting_conformations.grow_cubic(6, 10)
+            key = polymer.tobytes()
+            counts[key] = counts.get(key, 0) + 1
+        # 4 bonds times 4 moves, less the move of each bond that lands on the starting ring itself
+        assert len(counts) == 12
+        # each has probability 1/12: mean 667, standard deviation about 25
+        assert min(counts.values()) > 540 and max(counts.values()) < 800
 
 
 class TestCreateRandomWalk:

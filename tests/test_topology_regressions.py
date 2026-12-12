@@ -32,9 +32,9 @@ def test_simplify_keeps_the_closing_edge_in_the_bound():
 def test_mutual_simplify_keeps_a_triangle():
     """Two far unlinked rings used to come back as 2-point non-polygons."""
     np.random.seed(0)
-    ring1 = np.array(grow_cubic(500, 11), dtype=float)
+    ring1 = np.array(grow_cubic(500, 11, legacy_rng=True), dtype=float)
     np.random.seed(1)
-    ring2 = np.array(grow_cubic(500, 11), dtype=float) + np.array([100.0, 0, 0])
+    ring2 = np.array(grow_cubic(500, 11, legacy_rng=True), dtype=float) + np.array([100.0, 0, 0])
     ring1, ring2 = mutualSimplify(ring1, ring2)
     assert len(ring1) >= 3
     assert len(ring2) >= 3
