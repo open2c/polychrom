@@ -107,6 +107,43 @@ class TestGrowCubic:
         unique_positions = np.unique(polymer, axis=0)
         assert len(unique_positions) == N, f"Self-intersection detected: {N - len(unique_positions)} duplicates"
 
+    @pytest.mark.parametrize(
+        "N, method, digest, next_draw",
+        [
+            (1000, "standard", "4e6a673730741f75", 1676306619),
+            (1000, "extended", "514eed51613283ce", 1688410665),
+            (1001, "linear", "0f513c41d48040e8", 1398161483),
+        ],
+    )
+    def test_grow_cubic_reproducible(self, N, method, digest, next_draw):
+        """Test that a seed gives the same conformation and random state as before (values from 0cd8519)"""
+        import hashlib
+
+        np.random.seed(42)
+        polymer = starting_conformations.grow_cubic(N, 15, method)
+        assert hashlib.sha256(np.ascontiguousarray(polymer, dtype="<i8").tobytes()).hexdigest()[:16] == digest
+        assert np.random.randint(0, 2**31) == next_draw
+
+    def test_legacy_random_sampler(self):
+        """Test that the sampler behind grow_cubic draws exactly like np.random"""
+        sizes = [1, 2, 3, 4, 7, 1000, 65537, 2**31 + 1] * 3000  # more than one chunk of words
+        for seed in range(3):
+            np.random.seed(seed)
+            np.random.standard_normal()  # leaves a cached Gaussian in the state
+            randint, random, sync = starting_conformations._legacy_random_sampler()
+            fast = [(randint(n), random()) for n in sizes]
+            sync()
+            fast_state = np.random.get_state()
+
+            np.random.seed(seed)
+            np.random.standard_normal()
+            slow = [(np.random.randint(0, n), np.random.random()) for n in sizes]
+            slow_state = np.random.get_state()
+
+            assert fast == slow
+            assert fast_state[2:] == slow_state[2:]
+            assert np.array_equal(fast_state[1], slow_state[1])
+
 
 class TestCreateRandomWalk:
     """Tests for create_random_walk function"""
