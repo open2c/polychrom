@@ -469,15 +469,19 @@ class ContactMapAccumulator(object):
         Number of threads. Default is 2/3 of the available cores (:func:`default_threads`).
     seed : int or numpy Generator, optional
         Seed for the subsampling of monomers
+    dtype : np.float32 (default) or np.float64
+        Precision of the distance calculation. Coordinates are converted to it.
 
     Notes
     -----
-    The result is identical to that of the legacy code for float64 coordinates.
-    float32 coordinates are processed in float32, so a pair whose distance is within
-    rounding error of the cutoff can be classified differently (~1 pair in 10^7).
+    Distances are calculated in float32 by default, which is what simulations save
+    and is faster. Compared to a float64 calculation (the legacy code, cKDTree), a pair
+    whose distance is within rounding error of the cutoff can be classified
+    differently: about 1 pair in 10^7. With dtype=np.float64 the map is identical to
+    that of the legacy code.
     """
 
-    def __init__(self, N, cutoff, bins=None, nbins=None, nthreads=None, seed=None):
+    def __init__(self, N, cutoff, bins=None, nbins=None, nthreads=None, seed=None, dtype=np.float32):
         if _contact_kernel is None:
             raise ImportError(
                 "polychrom._contact_kernel is not built; run `python setup.py build_ext --inplace` "
@@ -489,6 +493,9 @@ class ContactMapAccumulator(object):
             raise ValueError("cutoff must be positive")
         self.nthreads = default_threads() if nthreads is None else max(1, int(nthreads))
         self.rng = np.random.default_rng(seed)
+        self.dtype = np.dtype(dtype)
+        if self.dtype not in (np.float32, np.float64):
+            raise ValueError("dtype must be float32 or float64")
 
         if bins is None:
             bins = np.arange(self.N, dtype=np.int32)
@@ -535,12 +542,11 @@ class ContactMapAccumulator(object):
             raise ValueError("Incorrect polymer data shape. Must be Nx3 or BxNx3.")
         if data.shape[1] != self.N:
             raise ValueError(f"Expected conformations of {self.N} monomers, got {data.shape[1]}")
-        if data.dtype == np.float32:
+        if self.dtype == np.float32:
             func = _contact_kernel.accumulate_float32
         else:
             func = _contact_kernel.accumulate_float64
-            data = data.astype(np.float64, copy=False)
-        data = np.ascontiguousarray(data)
+        data = np.ascontiguousarray(data, dtype=self.dtype)
 
         frac = _resolve_fraction(subsample, self.cutoff)
         B = data.shape[0]

@@ -118,8 +118,12 @@ def brute_force_map(confs, cutoff, bins=None, nbins=None):
 
 
 def random_walks(nconf, N, seed=0, step=1.0):
+    """
+    Random walks with coordinates rounded to 1/64, so that squared distances are exact
+    in both float32 and float64, and all the contact finders must agree exactly.
+    """
     rng = np.random.default_rng(seed)
-    return [np.cumsum(rng.normal(0, step, (N, 3)), axis=0) for _ in range(nconf)]
+    return [np.round(np.cumsum(rng.normal(0, step, (N, 3)), axis=0) * 64) / 64 for _ in range(nconf)]
 
 
 def test_accumulator_matches_brute_force():
@@ -160,16 +164,24 @@ def test_accumulator_geometry_and_dtypes():
     line = rng.random((200, 3)) * [5, 0, 0] - 1000
     point = np.zeros((50, 3))
     for conf, cutoff in [(stretched, 3.5), (flat, 0.6), (line, 0.1), (point, 1.0)]:
-        acc = cm.ContactMapAccumulator(len(conf), cutoff, nthreads=4)
+        acc = cm.ContactMapAccumulator(len(conf), cutoff, nthreads=4, dtype=np.float64)
         acc.add(conf)
         assert np.array_equal(acc.result(), brute_force_map([conf], cutoff))
 
-    # float32 input is processed in float32: same map up to pairs right at the cutoff
-    confs = random_walks(3, 400, seed=4, step=0.7)
+    # arbitrary coordinates: float64 is exact, float32 (default) can differ for pairs right at the cutoff
+    rng = np.random.default_rng(4)
+    confs = [np.cumsum(rng.normal(0, 0.7, (400, 3)), axis=0) for _ in range(3)]
     ref = brute_force_map(confs, 2.0)
-    acc = cm.ContactMapAccumulator(400, 2.0)
-    acc.add(np.array(confs, dtype=np.float32))
-    assert np.abs(acc.result() - ref).sum() <= 1e-4 * ref.sum()
+    for dtype in [np.float32, np.float64]:
+        for data in [np.array(confs), np.array(confs, dtype=np.float32).astype(np.float64)]:
+            acc = cm.ContactMapAccumulator(400, 2.0, dtype=dtype)
+            acc.add(data)
+            if dtype == np.float64 and data.dtype == np.float64 and np.array_equal(data, np.array(confs)):
+                assert np.array_equal(acc.result(), ref)
+            else:
+                assert np.abs(acc.result() - ref).sum() <= 1e-4 * ref.sum()
+    with pytest.raises(ValueError):
+        cm.ContactMapAccumulator(400, 2.0, dtype=np.int32)
     # integer input is converted
     acc = cm.ContactMapAccumulator(400, 2.0)
     acc.add(np.round(np.array(confs)).astype(int))
