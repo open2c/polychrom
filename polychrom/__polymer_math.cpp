@@ -201,6 +201,10 @@ void _mutualSimplifyCpp (
 
     int i;
 
+    ret[0] = N1;
+    ret[1] = N2;
+    if (N1 <= 3) return;  // a triangle is the minimal closed polygon
+
     position1=vector<point>(N1);
     newposition1=vector<point>(N1);
 
@@ -331,7 +335,8 @@ int _simplifyCpp (double *datax, double *datay, double *dataz, int N)
     int t=0,s=0,k=0;
     int turn=0;
     bool breakflag;
-    float maxdist;
+    double maxdist;
+
     vector <point> position;
     vector <point> newposition;
     vector <int> todelete;
@@ -353,9 +358,9 @@ int _simplifyCpp (double *datax, double *datay, double *dataz, int N)
         {
         if (N <= 3) break;  // a triangle is the minimal closed polygon
         maxdist = 0;
-        for (i=0;i<N-1;i++)
+        for (i=0;i<N;i++)
         {
-        if (dist(position[i],position[i+1]) > maxdist) {maxdist = dist(position[i],position[i+1]);}
+        if (dist(position[i],position[(i+1)%N]) > maxdist) {maxdist = dist(position[i],position[(i+1)%N]);}
         }
         turn++;
         M=0;
@@ -367,7 +372,7 @@ int _simplifyCpp (double *datax, double *datay, double *dataz, int N)
             for (k=0;k<N;k++)  //going over all triangles to check
                 {
                 long double dd = dist(position[j],position[k]);
-                if (dd  <  2 * maxdist)
+                if (dd  <=  2 * maxdist * (1 + 1e-12) + 1e-15)
                 {
 
                 if (k < j-2 || k > j+1)
@@ -387,7 +392,7 @@ int _simplifyCpp (double *datax, double *datay, double *dataz, int N)
 		        }
 		else
 		{
-			k+= max(((int)((float)dd/(float)maxdist )- 3), 0);
+			k+= max(((int)(dd / maxdist) - 3), 0);
 		}
                 }
             if (breakflag ==false)

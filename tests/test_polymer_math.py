@@ -2,6 +2,8 @@
 Tests for C++ polymer topology functions in _polymer_math module.
 """
 
+import os
+
 import numpy as np
 import pytest
 
@@ -416,9 +418,8 @@ class TestNx3Convention:
 
         far_square = np.array([[2.0, 0, 0], [3.0, 0, 0], [3.0, 1, 0], [2.0, 1, 0]])
         a, b = mutualSimplify(self.TRI, far_square)
-        # convention only: every returned point is one of the triangle's
-        # vertices (a 2-point result is the Task 3 bug, fixed there)
-        assert len(a) <= 3
+        # every returned point is one of the input vertices (no transpose)
+        assert len(a) == 3
         dists = np.linalg.norm(a[:, None, :] - self.TRI[None, :, :], axis=2)
         assert dists.min(axis=1).max() < 1e-9
         dists_b = np.linalg.norm(b[:, None, :] - far_square[None, :, :], axis=2)
@@ -431,3 +432,29 @@ class TestNx3Convention:
         getLinkingNumber(a, b, simplify=False, randomOffset=True)
         assert np.array_equal(a, self.TRI)
         assert np.array_equal(b, self.SQ)
+
+
+class TestSimplificationCorrectness:
+    """The shipped distance skip can miss the closing edge; mutualSimplify
+    can return a 2-point non-polygon."""
+
+    def test_simplify_long_closure_matches_exact_reference(self):
+        from polychrom.polymer_analyses import alexander_invariants, simplifyPolymer
+
+        path = os.path.join(os.path.dirname(__file__), "data", "closure_bug_ring.npy")
+        ring = np.load(path)
+        before = alexander_invariants(ring, simplify=False, rng=np.random.default_rng(0))
+        simplified = simplifyPolymer(ring)
+        after = alexander_invariants(simplified, simplify=False, rng=np.random.default_rng(1))
+        assert before == after
+
+    def test_mutual_simplify_never_below_triangle(self):
+        from polychrom.polymer_analyses import mutualSimplify
+        from polychrom.starting_conformations import grow_cubic
+
+        np.random.seed(0)
+        a = np.array(grow_cubic(500, 11), dtype=float)
+        np.random.seed(1)
+        b = np.array(grow_cubic(500, 11), dtype=float) + np.array([100.0, 0, 0])
+        ra, rb = mutualSimplify(a, b)
+        assert len(ra) >= 3 and len(rb) >= 3
