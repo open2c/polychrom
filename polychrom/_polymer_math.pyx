@@ -1,4 +1,4 @@
-# distutils: language=c++ 
+# distutils: language=c++
 
 cimport cython
 
@@ -7,28 +7,49 @@ import numpy as np
 
 cdef extern from "__polymer_math.h":
     long int _getLinkingNumberCpp(int M, double *olddata, int N)
-    void _mutualSimplifyCpp ( 
+    void _mutualSimplifyCpp (
         double *datax1, double *datay1, double *dataz1, int N1,
         double *datax2, double *datay2, double *dataz2, int N2,
-        long *ret
+        long *ret, int forceGrid
     )
-    int _simplifyCpp (double *datax, double *datay, double *dataz, int N) 
+    int _simplifyCpp (double *datax, double *datay, double *dataz, int N, int forceGrid)
+    int _gridSelftestCpp (double *datax, double *datay, double *dataz, int N,
+                          double cell, double radius, int moves, int seed, double longLen)
 
 
+
+
+def _as_nx3(data, name):
+    """Nx3 copy; 3x3 means Nx3, unambiguous 3xN is transposed."""
+    arr = np.asarray(data, dtype=np.double)
+    if arr.ndim != 2:
+        raise ValueError(f"{name} must be a 2-D array, got shape {arr.shape}")
+    if arr.shape[1] == 3:
+        return np.array(arr, dtype=np.double, order="C", copy=True)
+    if arr.shape[0] == 3:
+        return np.array(arr.T, dtype=np.double, order="C", copy=True)
+    raise ValueError(f"{name} must be an (N, 3) array, got shape {arr.shape}")
+
+
+def _grid_selftest(points, cell, radius, moves=0, seed=0, long_len=0.0):
+    """Test-only: missed candidates after `moves` midpoint moves (0 is correct)."""
+    data = _as_nx3(points, "points")
+    cdef double[:] xs = np.array(data[:, 0], dtype=np.double, order="C")
+    cdef double[:] ys = np.array(data[:, 1], dtype=np.double, order="C")
+    cdef double[:] zs = np.array(data[:, 2], dtype=np.double, order="C")
+    if len(xs) == 0:
+        return 0
+    return _gridSelftestCpp(
+        &xs[0], &ys[0], &zs[0], len(xs), float(cell), float(radius), int(moves), int(seed),
+        float(long_len)
+    )
 
 
 def getLinkingNumber(data1, data2, randomOffset=True):
-    if len(data1) == 3:
-        data1 = np.array(data1.T)
-    if len(data2) == 3:
-        data2 = np.array(data2.T)
-    if len(data1[0]) != 3:
-        raise ValueError
-    if len(data2[0]) != 3:
-        raise ValueError
-    data1 = np.asarray(data1, dtype=np.double, order="C")
-    data2 = np.asarray(data2, dtype=np.double, order="C")
+    data1 = _as_nx3(data1, "data1")
+    data2 = _as_nx3(data2, "data2")
     if randomOffset:
+        # _as_nx3 returns a copy, so the caller's arrays are not perturbed
         data1 += np.random.random(data1.shape) * 0.0000001
         data2 += np.random.random(data2.shape) * 0.0000001
     cdef double[:,:] olddata = np.concatenate([data1, data2], axis=0)
@@ -40,18 +61,11 @@ def getLinkingNumber(data1, data2, randomOffset=True):
     return L
 
 
-def mutualSimplify(data1, data2):
-    """a weave.inline wrapper for polymer simplification code
-    Calculates a simplified topologically equivalent polymer ring"""
+def mutualSimplify(data1, data2, force_grid=0):
+    """Simplified rings; force_grid is test-only."""
 
-    if len(data1) != 3:
-        data1 = np.transpose(data1)
-    if len(data1) != 3:
-        raise ValueError("Wrong dimensions of data")
-    if len(data2) != 3:
-        data2 = np.transpose(data2)
-    if len(data2) != 3:
-        raise ValueError("Wrong dimensions of data")
+    data1 = _as_nx3(data1, "data1").T
+    data2 = _as_nx3(data2, "data2").T
 
     cdef double[:] datax1 = np.array(data1[0], float, order="C")
     cdef double[:] datay1 = np.array(data1[1], float, order="C")
@@ -64,12 +78,12 @@ def mutualSimplify(data1, data2):
     cdef int N1 = len(datax1)
     cdef int N2 = len(datax2)
 
-    cdef long[:] ret = np.array([1, 1])
+    cdef long[:] ret = np.array([1, 1], dtype="l")
 
     _mutualSimplifyCpp(
         &datax1[0], &datay1[0], &dataz1[0], N1,
         &datax2[0], &datay2[0], &dataz2[0], N2,
-        &ret[0])
+        &ret[0], int(force_grid))
 
     data1 = np.array([datax1, datay1, dataz1]).T
     data2 = np.array([datax2, datay2, dataz2]).T
@@ -77,21 +91,17 @@ def mutualSimplify(data1, data2):
     return data1[:ret[0]], data2[:ret[1]]
 
 
-def simplifyPolymer(data):
-    """a weave.inline wrapper for polymer simplification code
-    Calculates a simplified topologically equivalent polymer ring"""
+def simplifyPolymer(data, force_grid=0):
+    """Simplified ring; force_grid is test-only."""
 
-    if len(data) != 3:
-        data = np.transpose(data)
-    if len(data) != 3:
-        raise ValueError("Wrong dimensions of data")
+    data = _as_nx3(data, "data").T
     cdef double[:] datax = np.array(data[0], float, order="C")
     cdef double[:] datay = np.array(data[1], float, order="C")
     cdef double[:] dataz = np.array(data[2], float, order="C")
-    
+
     cdef int N = len(datax)
 
-    new_N = _simplifyCpp(&datax[0], &datay[0], &dataz[0], N)
+    new_N = _simplifyCpp(&datax[0], &datay[0], &dataz[0], N, int(force_grid))
 
     data = np.array([datax, datay, dataz]).T
 
